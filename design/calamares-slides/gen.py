@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""Maze Linux Calamares slideshow generator — writes slide-NN.svg (English) and
-slide-NN.tr.svg (Turkish), 1600x960. show.qml picks the set for the language
-the installer runs in. Render each to PNG next to it (rsvg-convert)."""
-import base64, os, sys
+"""Maze Linux Calamares slideshow generator — "Gölge" design: a full-bleed maze
+under a low raking light, black and grey only. Writes slide-NN.svg (English)
+or slide-NN.tr.svg (Turkish), 1600x960; render each to PNG with rsvg-convert, then save it greyscale
+(magick f.png -colorspace Gray -define png:color-type=0 f.png) — the design has
+no colour, and that keeps each slide ~40% smaller.
+show.qml picks the set for the installer's language.
+
+Usage: gen.py <brand-pixmaps-dir> [en|tr]
+
+The slides are shown scaled down to roughly 880x530, so keep text sizes as
+they are: anything smaller than ~20px here becomes unreadable on screen."""
+import base64, os, random, sys
 
 OUT = os.path.dirname(os.path.abspath(__file__))
-BRAND = sys.argv[1]  # dir with maze-logo.png / maze-simple-logo.png
+BRAND = sys.argv[1]
+LANG = sys.argv[2] if len(sys.argv) > 2 else "en"
+SUFFIX = "" if LANG == "en" else "." + LANG
 W, H = 1600, 960
 TOTAL = 7
 
@@ -13,208 +23,228 @@ def b64(name):
     with open(os.path.join(BRAND, name), "rb") as f:
         return base64.b64encode(f.read()).decode()
 
-LOGO = b64("maze-logo.png")
 MARK = b64("maze-simple-logo.png")
+LOGO = b64("maze-logo.png")       # 669x373 wordmark
 
-FONT = "Inter, 'Inter Display', 'DejaVu Sans', sans-serif"
-MONO = "'JetBrains Mono', 'DejaVu Sans Mono', monospace"
-FG = "#f4f4f5"
-DIM = "#9d9da8"
-LINE = "#e9e9ee"
+SANS = "Inter, 'DejaVu Sans', sans-serif"
+DISP = "'Inter Display', Inter, 'DejaVu Sans', sans-serif"
 
-DEFS = """
-<defs>
-  <radialGradient id="bloom" cx="0.72" cy="0.55" r="0.55">
-    <stop offset="0" stop-color="#262629" stop-opacity="0.85"/>
-    <stop offset="1" stop-color="#0a0a0b" stop-opacity="0"/>
-  </radialGradient>
-  <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
-    <stop offset="0" stop-color="#ffffff" stop-opacity="0.10"/>
-    <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
-  </radialGradient>
-  <linearGradient id="silver" x1="0" y1="0" x2="0" y2="1">
-    <stop offset="0" stop-color="#ffffff"/>
-    <stop offset="1" stop-color="#b9b9c0"/>
-  </linearGradient>
-  <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-    <feGaussianBlur stdDeviation="7" result="b"/>
-    <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-  </filter>
-</defs>"""
-
-def background():
-    # True black, a soft bloom, and the Maze mark embossed very faintly in a
-    # corner — the same idea as the default wallpaper.
-    return f"""
-<rect width="{W}" height="{H}" fill="#0a0a0b"/>
-<rect width="{W}" height="{H}" fill="url(#bloom)"/>
-<image href="data:image/png;base64,{MARK}" x="1180" y="-190" width="620" height="620" opacity="0.045"/>
-<image href="data:image/png;base64,{MARK}" x="-260" y="600" width="560" height="560" opacity="0.035"/>"""
-
-def footer(n):
-    dots = "".join(
-        f'<rect x="{1330 + i*30}" y="872" width="{18 if i == n-1 else 8}" height="8" rx="4" '
-        f'fill="{FG if i == n-1 else "#3a3a40"}"/>' for i in range(TOTAL))
-    return f"""
-<image href="data:image/png;base64,{MARK}" x="96" y="858" width="36" height="36" opacity="0.9"/>
-<text x="148" y="884" font-family="{FONT}" font-size="22" font-weight="600" letter-spacing="5" fill="{DIM}">MAZE LINUX</text>
-{dots}"""
-
-def text_block(kicker, title_lines, body_lines, x=790, y=330):
-    out = [f'<text x="{x}" y="{y}" font-family="{FONT}" font-size="22" font-weight="600" '
-           f'letter-spacing="4" fill="{DIM}">{kicker}</text>']
-    ty = y + 78
-    for t in title_lines:
-        out.append(f'<text x="{x}" y="{ty}" font-family="{FONT}" font-size="58" font-weight="700" '
-                   f'fill="url(#silver)">{t}</text>')
-        ty += 74
-    by = ty + 26
-    for b in body_lines:
-        out.append(f'<rect x="{x}" y="{by-15}" width="12" height="12" fill="none" stroke="{LINE}" stroke-width="2.5"/>')
-        out.append(f'<text x="{x+34}" y="{by}" font-family="{FONT}" font-size="29" fill="{DIM}">{b}</text>')
-        by += 54
-    return "\n".join(out)
-
-def art(inner, cx=420, cy=470):
-    return f"""
-<circle cx="{cx}" cy="{cy}" r="300" fill="url(#halo)"/>
-<g transform="translate({cx},{cy})" fill="none" stroke="{LINE}" stroke-width="5"
-   stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">{inner}</g>"""
-
-def svg(body):
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" '
-            f'viewBox="0 0 {W} {H}">{DEFS}{background()}{body}</svg>')
-
-
-# Every word on the slides, per language. Lines must stay short: titles ~22
-# characters, bullets ~44, or they run off the right edge.
+# Every word on the slides. Title lines ~18 characters, sub lines ~44,
+# feature titles ~24, feature descriptions ~44 — longer runs into the maze.
 TEXT = {
     "en": {
-        "welcome": ("Welcome to Maze Linux", "A private, secure and AI-native desktop.",
-                    "Sit back — the installation takes a few minutes."),
+        1: ("Welcome to Maze Linux",
+            ["A private, secure and AI-native desktop.",
+             "Sit back — the installation takes a few minutes."]),
         2: ("SECURE BY DEFAULT", ["Protected from", "the first instruction"],
-            ["Secure Boot with a key unique to your PC", "Full-disk encryption (LUKS2)",
-             "AppArmor and a firewall, on out of the box"]),
+            ["Secure Boot, full-disk encryption and a", "firewall are on from the very first boot."],
+            [("Secure Boot", "Signed with a key unique to your PC"),
+             ("LUKS2 encryption", "Your whole disk, locked with your passphrase"),
+             ("AppArmor + firewall", "Apps and network traffic kept in check")]),
         3: ("YOUR NETWORK, YOUR RULES", ["Every connection", "under your control"],
-            ["Maze Guard spots attacks on public Wi-Fi", "Maze Cloak randomizes your MAC address",
-             "Kill switches for camera, microphone, radios"]),
+            ["On café Wi-Fi as much as at home,", "you decide what gets in and what goes out."],
+            [("Maze Guard", "Spots attacks on public Wi-Fi"),
+             ("Maze Cloak", "Randomizes your MAC address"),
+             ("Kill switches", "For the camera, microphone and radios")]),
         4: ("ANONYMOUS BY DESIGN", ["Private conversations,", "private files"],
-            ["Haze: encrypted peer-to-peer chat over Tor", "HazeDrop: anonymous encrypted file transfer",
-             "Entropy Shield: Tor, DNSCrypt and I2P"]),
+            ["Tools that route through Tor and I2P,", "built in rather than bolted on."],
+            [("Haze", "Encrypted peer-to-peer chat over Tor"),
+             ("HazeDrop", "Anonymous, encrypted file transfer"),
+             ("Entropy Shield", "Tor, DNSCrypt and I2P protection")]),
         5: ("AI THAT STAYS HOME", ["Your AI,", "on your machine"],
-            ["Maze AI runs local models with Ollama", "By default, nothing leaves your computer",
-             "Every risky action asks you first"]),
+            ["Maze AI runs language models locally,", "so your questions stay on your computer."],
+            [("Maze AI", "Runs local models with Ollama"),
+             ("Private by default", "By default, nothing leaves your computer"),
+             ("You stay in charge", "Every risky action asks you first")]),
         6: ("SAFETY NET", ["Broke something?", "Just go back."],
-            ["A snapshot before every update", "Roll back with one command: maze-rollback",
-             "A recovery image if an update breaks boot"]),
+            ["Updates can be undone, so a bad one", "never costs you a working system."],
+            [("Automatic snapshots", "Taken before every update"),
+             ("maze-rollback", "Roll back with a single command"),
+             ("Recovery image", "For when an update breaks startup")]),
         7: ("ALWAYS UP TO DATE", ["Rolling, signed,", "and checked"],
-            ["Updates are signed by Maze and Arch Linux", "Maze Control Center for everyday settings",
-             "maze-doctor tells you if anything is wrong"]),
-        "before update": "before update",
-        "all good": "all good",
+            ["Fresh software every day, with every", "package verified before it installs."],
+            [("Signed updates", "By Maze and Arch Linux"),
+             ("Maze Control Center", "Everyday settings in one place"),
+             ("maze-doctor", "Tells you if anything is wrong")]),
     },
     "tr": {
-        "welcome": ("Maze Linux'a hoş geldiniz", "Gizli, güvenli ve yapay zekâ destekli bir masaüstü.",
-                    "Arkanıza yaslanın — kurulum birkaç dakika sürer."),
+        1: ("Maze Linux'a hoş geldiniz",
+            ["Gizli, güvenli ve yapay zekâ destekli bir masaüstü.",
+             "Arkanıza yaslanın — kurulum birkaç dakika sürer."]),
         2: ("VARSAYILAN OLARAK GÜVENLİ", ["İlk komuttan", "itibaren korumalı"],
-            ["Bilgisayarınıza özel anahtarla Secure Boot", "Tam disk şifreleme (LUKS2)",
-             "AppArmor ve güvenlik duvarı hazır gelir"]),
+            ["Secure Boot, tam disk şifreleme ve güvenlik", "duvarı ilk açılıştan itibaren etkin."],
+            [("Secure Boot", "Size özel anahtarla imzalı açılış"),
+             ("LUKS2 şifreleme", "Diskin tamamı parolanızla kilitli"),
+             ("AppArmor + güvenlik duvarı", "Uygulamalar ve ağ trafiği denetimde")]),
         3: ("AĞINIZ, KURALLARINIZ", ["Her bağlantı", "sizin kontrolünüzde"],
-            ["Maze Guard açık Wi-Fi'da saldırıyı yakalar", "Maze Cloak MAC adresinizi rastgele yapar",
-             "Kamera, mikrofon ve radyolar için kapatma"]),
+            ["Kafedeki Wi-Fi'da da evdeki gibi, neyin", "girip çıkacağına siz karar verirsiniz."],
+            [("Maze Guard", "Açık Wi-Fi'daki saldırıları yakalar"),
+             ("Maze Cloak", "MAC adresinizi rastgele yapar"),
+             ("Kapatma anahtarları", "Kamera, mikrofon ve radyolar için")]),
         4: ("TASARIMDAN ANONİM", ["Gizli sohbetler,", "gizli dosyalar"],
-            ["Haze: Tor üzerinden şifreli P2P sohbet", "HazeDrop: anonim, şifreli dosya aktarımı",
-             "Entropy Shield: Tor, DNSCrypt ve I2P"]),
+            ["Tor ve I2P üzerinden çalışan araçlar;", "sonradan eklenmiş değil, sistemin parçası."],
+            [("Haze", "Tor üzerinden şifreli P2P sohbet"),
+             ("HazeDrop", "Anonim, şifreli dosya aktarımı"),
+             ("Entropy Shield", "Tor, DNSCrypt ve I2P koruması")]),
         5: ("EVDE KALAN YAPAY ZEKÂ", ["Yapay zekânız,", "kendi makinenizde"],
-            ["Maze AI yerel modelleri Ollama'yla çalıştırır", "Varsayılan olarak hiçbir şey dışarı çıkmaz",
-             "Riskli her işlemde önce size sorar"]),
+            ["Maze AI dil modellerini yerelde çalıştırır;", "sorularınız bilgisayarınızda kalır."],
+            [("Maze AI", "Yerel modelleri Ollama ile çalıştırır"),
+             ("Varsayılan olarak gizli", "Hiçbir şey bilgisayarınızdan çıkmaz"),
+             ("Kontrol sizde", "Riskli her işlemde önce size sorar")]),
         6: ("GÜVENLİK AĞI", ["Bir şey mi bozuldu?", "Geri dönün."],
-            ["Her güncellemeden önce bir anlık görüntü", "Tek komutla geri alın: maze-rollback",
-             "Açılış bozulursa kurtarma imajı"]),
+            ["Güncellemeler geri alınabilir; kötü bir", "güncelleme çalışan sisteminize mal olmaz."],
+            [("Otomatik anlık görüntü", "Her güncellemeden önce alınır"),
+             ("maze-rollback", "Tek komutla geri alın"),
+             ("Kurtarma imajı", "Güncelleme açılışı bozarsa diye")]),
         7: ("HER ZAMAN GÜNCEL", ["Sürekli, imzalı", "ve denetlenmiş"],
-            ["Güncellemeler Maze ve Arch Linux imzalı", "Günlük ayarlar için Maze Control Center",
-             "maze-doctor bir sorun varsa söyler"]),
-        "before update": "güncellemeden önce",
-        "all good": "her şey yolunda",
+            ["Her gün güncel yazılım; her paket", "kurulmadan önce doğrulanır."],
+            [("İmzalı güncellemeler", "Maze ve Arch Linux imzalı"),
+             ("Maze Control Center", "Günlük ayarlar tek yerde"),
+             ("maze-doctor", "Bir sorun varsa size söyler")]),
     },
 }
-LANG = sys.argv[2] if len(sys.argv) > 2 else "en"
 L = TEXT[LANG]
-SUFFIX = "" if LANG == "en" else "." + LANG
 
-slides = []
+DEFS = """
+<filter id="grain" x="0" y="0" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="3" stitchTiles="stitch"/>
+  <feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.04 0"/></filter>
+<filter id="soft" x="-5%" y="-5%" width="110%" height="110%"><feGaussianBlur stdDeviation="3"/></filter>
+<linearGradient id="silver" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#a8a8a8"/></linearGradient>
+<linearGradient id="fadeL" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0a0a0b"/>
+  <stop offset="0.44" stop-color="#0a0a0b" stop-opacity="0.95"/><stop offset="0.70" stop-color="#0a0a0b" stop-opacity="0"/></linearGradient>
+<radialGradient id="center" cx="0.5" cy="0.48" r="0.5"><stop offset="0" stop-color="#0a0a0b" stop-opacity="0.98"/>
+  <stop offset="0.62" stop-color="#0a0a0b" stop-opacity="0.93"/><stop offset="1" stop-color="#0a0a0b" stop-opacity="0.45"/></radialGradient>
+<radialGradient id="edge" cx="0.5" cy="0.5" r="0.75"><stop offset="0.7" stop-color="#0a0a0b" stop-opacity="0"/>
+  <stop offset="1" stop-color="#0a0a0b" stop-opacity="0.9"/></radialGradient>"""
 
-# 1 — welcome
-slides.append(f"""
-<circle cx="800" cy="400" r="340" fill="url(#halo)"/>
-<image href="data:image/png;base64,{LOGO}" x="565" y="170" width="470" height="262"/>
-<text x="800" y="545" text-anchor="middle" font-family="{FONT}" font-size="58" font-weight="700" fill="url(#silver)">{L["welcome"][0]}</text>
-<text x="800" y="605" text-anchor="middle" font-family="{FONT}" font-size="29" fill="{DIM}">{L["welcome"][1]}</text>
-<text x="800" y="650" text-anchor="middle" font-family="{FONT}" font-size="29" fill="{DIM}">{L["welcome"][2]}</text>
-{footer(1)}""")
 
-# 2 — secure boot chain
-shield = """
-<path d="M0,-210 L170,-150 L170,10 C170,120 90,185 0,225 C-90,185 -170,120 -170,10 L-170,-150 Z"/>
-<rect x="-70" y="-60" width="140" height="140" rx="6"/>
-<path d="M-70,-10 H-40 V40 H40 V-10"/>
-<circle cx="0" cy="5" r="14"/><path d="M0,19 V40"/>"""
-slides.append(art(shield) + text_block(*L[2]) + footer(2))
+# ----------------------------------------------------------------------------- maze
+def make_maze(cols, rows, seed):
+    rnd = random.Random(seed)
+    east = [[True]*rows for _ in range(cols)]
+    south = [[True]*rows for _ in range(cols)]
+    seen = [[False]*rows for _ in range(cols)]
+    stack = [(0, 0)]; seen[0][0] = True
+    while stack:
+        c, r = stack[-1]
+        nb = [(c+dc, r+dr) for dc, dr in ((1,0),(-1,0),(0,1),(0,-1))
+              if 0 <= c+dc < cols and 0 <= r+dr < rows and not seen[c+dc][r+dr]]
+        if not nb: stack.pop(); continue
+        nc, nr = rnd.choice(nb)
+        if nc > c: east[c][r] = False
+        elif nc < c: east[nc][r] = False
+        elif nr > r: south[c][r] = False
+        else: south[c][nr] = False
+        seen[nc][nr] = True; stack.append((nc, nr))
+    segs = []                       # merged wall runs, in cell units
+    for c in range(cols - 1):
+        r = 0
+        while r < rows:
+            if east[c][r]:
+                r0 = r
+                while r < rows and east[c][r]: r += 1
+                segs.append(((c+1, r0), (c+1, r)))
+            else: r += 1
+    for r in range(rows - 1):
+        c = 0
+        while c < cols:
+            if south[c][r]:
+                c0 = c
+                while c < cols and south[c][r]: c += 1
+                segs.append(((c0, r+1), (c, r+1)))
+            else: c += 1
+    return segs
 
-# 3 — network control
-net = """
-<rect x="-55" y="-55" width="110" height="110" rx="10"/>
-<rect x="-22" y="-22" width="44" height="44" rx="4"/>
-<circle cx="-190" cy="-150" r="34"/><circle cx="190" cy="-150" r="34"/>
-<circle cx="-190" cy="150" r="34"/><circle cx="190" cy="150" r="34"/>
-<path d="M-160,-126 L-55,-40"/><path d="M160,-126 L55,-40"/><path d="M-160,126 L-55,40"/>
-<path d="M160,126 L55,40" stroke-dasharray="4 16"/>
-<path d="M92,68 L128,104 M128,68 L92,104" stroke-width="7"/>"""
-slides.append(art(net) + text_block(*L[3]) + footer(3))
+def maze_layer(seed, light, clear=None):
+    """Full-bleed maze, lit from `light` (cx, cy as fractions); the cast
+    shadows fall away from the light."""
+    S, cols, rows = 72, 24, 15
+    ox, oy = -40, -60
+    segs = make_maze(cols, rows, seed)
+    lx, ly = light
+    sx = -46 if lx > 0.5 else 46
+    sy = 46 if ly < 0.5 else -46
+    sh, wl = [], []
+    for (a, b) in segs:
+        x1, y1, x2, y2 = ox + a[0]*S, oy + a[1]*S, ox + b[0]*S, oy + b[1]*S
+        if clear:   # leave an open room (no walls) inside this ellipse
+            ccx, ccy, rx, ry = clear
+            if any(((x1 + (x2-x1)*k/8 - ccx)/rx)**2 + ((y1 + (y2-y1)*k/8 - ccy)/ry)**2 < 1 for k in range(9)):
+                continue
+        sh.append(f'<polygon points="{x1},{y1} {x2},{y2} {x2+sx},{y2+sy} {x1+sx},{y1+sy}"/>')
+        wl.append(f'M{x1},{y1} L{x2},{y2}')
+    hx, hy = (2 if sx < 0 else -2), (-2 if sy > 0 else 2)
+    walls = "".join(wl)
+    return f"""
+<radialGradient id="light" cx="{lx}" cy="{ly}" r="0.8"><stop offset="0" stop-color="#3a3a3a"/>
+  <stop offset="0.5" stop-color="#1c1c1c"/><stop offset="1" stop-color="#0a0a0b"/></radialGradient>
+<rect width="{W}" height="{H}" fill="url(#light)"/>
+<g fill="#000" opacity="0.6" filter="url(#soft)">{''.join(sh)}</g>
+<path d="{walls}" stroke="#cfcfcf" stroke-width="7" stroke-linecap="square" fill="none"/>
+<path d="{walls}" stroke="#ffffff" stroke-opacity="0.5" stroke-width="2" stroke-linecap="square" fill="none" transform="translate({hx},{hy})"/>
+<rect width="{W}" height="{H}" fill="url(#edge)"/>"""
 
-# 4 — Tor
-onion = """
-<circle r="210"/><circle r="150" stroke-opacity="0.8"/><circle r="92" stroke-opacity="0.6"/>
-<circle r="16" fill="#e9e9ee"/>
-<path d="M-300,-40 C-200,-40 -150,40 -60,20" stroke-dasharray="2 14"/>
-<path d="M60,-20 C150,-40 200,40 300,40" stroke-dasharray="2 14"/>"""
-slides.append(art(onion) + text_block(*L[4]) + footer(4))
 
-# 5 — local AI
-chip = "".join(
-    f'<path d="M{p},-150 V-190"/><path d="M{p},150 V190"/><path d="M-150,{p} H-190"/><path d="M150,{p} H190"/>'
-    for p in (-90, -30, 30, 90))
-chip = f"""
-<rect x="-150" y="-150" width="300" height="300" rx="26"/>
-<rect x="-92" y="-92" width="184" height="184" rx="10" stroke-opacity="0.8"/>
-{chip}
-<text x="0" y="24" text-anchor="middle" font-family="{FONT}" font-size="72" font-weight="700"
-      fill="#e9e9ee" stroke="none">AI</text>"""
-slides.append(art(chip) + text_block(*L[5]) + footer(5))
+# ----------------------------------------------------------------------------- chrome
+def mark(x, y, s, op=1.0):
+    return f'<image href="data:image/png;base64,{MARK}" x="{x}" y="{y}" width="{s}" height="{s}" opacity="{op}"/>'
 
-# 6 — snapshots / rollback
-snap = f"""
-<path d="M-230,60 H230"/>
-<circle cx="-180" cy="60" r="20"/><circle cx="-60" cy="60" r="20"/>
-<circle cx="60" cy="60" r="20"/><circle cx="180" cy="60" r="26" fill="#e9e9ee"/>
-<path d="M180,20 C180,-130 -60,-130 -60,20" stroke-dasharray="1 0"/>
-<path d="M-84,-8 L-60,22 L-36,-8"/>
-<text x="-60" y="140" text-anchor="middle" font-family="'DejaVu Sans', sans-serif" font-size="26"
-      fill="#9d9da8" stroke="none">{L['before update']}</text>"""
-slides.append(art(snap) + text_block(*L[6]) + footer(6))
+def progress(n, x, y, w=320, h=4, gap=10):
+    seg = (w - (TOTAL - 1) * gap) / TOTAL
+    return "".join(f'<rect x="{x + i*(seg+gap):.1f}" y="{y}" width="{seg:.1f}" height="{h}" rx="{h/2}" '
+                   f'fill="{"#e6e6e6" if i < n else "#2e2e30"}"/>' for i in range(TOTAL))
 
-# 7 — updates / tools
-term = f"""
-<rect x="-230" y="-160" width="460" height="320" rx="18"/>
-<path d="M-230,-104 H230"/>
-<circle cx="-196" cy="-132" r="7"/><circle cx="-168" cy="-132" r="7"/><circle cx="-140" cy="-132" r="7"/>
-<text x="-196" y="-36" font-family="{MONO}" font-size="30" fill="#e9e9ee" stroke="none">$ sudo pacman -Syu</text>
-<text x="-196" y="16" font-family="{MONO}" font-size="30" fill="#9d9da8" stroke="none">$ maze-doctor</text>
-<path d="M-196,70 L-176,92 L-138,52" stroke-width="6"/>
-<text x="-118" y="84" font-family="{MONO}" font-size="26" fill="#9d9da8" stroke="none">{L['all good']}</text>"""
-slides.append(art(term) + text_block(*L[7]) + footer(7))
+def brand(x=96, y=74):
+    return (mark(x, y, 38, 0.92) +
+            f'<text x="{x+56}" y="{y+27}" font-family="{SANS}" font-size="19" font-weight="600" '
+            f'letter-spacing="5" fill="#8a8a8a">MAZE LINUX</text>')
 
+def bullet(x, y):
+    return (f'<rect x="{x}" y="{y-20}" width="20" height="20" fill="none" stroke="#c4c4c4" stroke-width="2.5"/>'
+            f'<rect x="{x+7}" y="{y-13}" width="6" height="6" fill="#c4c4c4"/>')
+
+def feature_slide(n, kicker, title, sub, feats):
+    x = 96
+    o = [f'<text x="{x}" y="222" font-family="{SANS}" font-size="20" font-weight="600" letter-spacing="5" fill="#8f8f8f">{kicker}</text>']
+    for i, t in enumerate(title):
+        o.append(f'<text x="{x}" y="{310 + i*84}" font-family="{DISP}" font-size="72" font-weight="700" '
+                 f'letter-spacing="-1.8" fill="url(#silver)">{t}</text>')
+    for i, s in enumerate(sub):
+        o.append(f'<text x="{x}" y="{470 + i*38}" font-family="{SANS}" font-size="27" fill="#8c8c8c">{s}</text>')
+    for i, (t, d) in enumerate(feats):
+        y = 610 + i * 84
+        o.append(bullet(x, y))
+        o.append(f'<text x="{x+40}" y="{y}" font-family="{SANS}" font-size="29" font-weight="600" fill="#ededed">{t}</text>')
+        o.append(f'<text x="{x+40}" y="{y+34}" font-family="{SANS}" font-size="22" fill="#7a7a7a">{d}</text>')
+    return (maze_layer(seed=100 + n, light=LIGHTS[n]) +
+            f'<rect width="{W}" height="{H}" fill="url(#fadeL)"/>' +
+            brand() + "".join(o) + progress(n, x, 880))
+
+def welcome(title, sub):
+    lw = 520
+    lh = lw * 373 / 669
+    o = [maze_layer(seed=101, light=(0.5, 0.15), clear=(800, 450, 640, 380)),
+         f'<rect width="{W}" height="{H}" fill="url(#center)"/>',
+         f'<image href="data:image/png;base64,{LOGO}" x="{(W-lw)/2:.0f}" y="150" width="{lw}" height="{lh:.0f}"/>',
+         f'<text x="800" y="530" text-anchor="middle" font-family="{DISP}" font-size="68" font-weight="700" '
+         f'letter-spacing="-1.6" fill="url(#silver)">{title}</text>']
+    for i, s in enumerate(sub):
+        o.append(f'<text x="800" y="{600 + i*42}" text-anchor="middle" font-family="{SANS}" font-size="28" fill="#8c8c8c">{s}</text>')
+    o.append(progress(1, 640, 860))
+    return "".join(o)
+
+# Light comes from a different corner on each slide so consecutive slides
+# don't look identical; always from the right, where the maze is visible.
+LIGHTS = {2: (0.80, 0.25), 3: (0.85, 0.75), 4: (0.70, 0.20), 5: (0.90, 0.50),
+          6: (0.75, 0.80), 7: (0.82, 0.30)}
+
+def svg(body):
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">'
+            f'<defs>{DEFS}</defs>{body}<rect width="{W}" height="{H}" filter="url(#grain)"/></svg>')
+
+slides = [welcome(*L[1])] + [feature_slide(n, *L[n]) for n in range(2, TOTAL + 1)]
 for i, body in enumerate(slides, 1):
     with open(os.path.join(OUT, f"slide-{i:02d}{SUFFIX}.svg"), "w") as f:
         f.write(svg(body))
-print(f"{len(slides)} slides")
+print(f"{len(slides)} slides ({LANG})")

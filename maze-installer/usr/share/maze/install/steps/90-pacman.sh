@@ -28,9 +28,9 @@ tconf="${TARGET}/etc/pacman.conf"
 if [[ -f "${tconf}" ]] && ! grep -q '^\[mazelinux\]' "${tconf}"; then
     log "Adding Maze Linux repository to target pacman.conf"
     if grep -q '^\[core\]' "${tconf}"; then
-        sed -i '/^\[core\]/i [mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://mazerepo.berkkucukk.com.tr/packages\n' "${tconf}"
+        sed -i '/^\[core\]/i [mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://repo.mazelinux.com.tr/packages\n' "${tconf}"
     else
-        printf '\n[mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://mazerepo.berkkucukk.com.tr/packages\n' >> "${tconf}"
+        printf '\n[mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://repo.mazelinux.com.tr/packages\n' >> "${tconf}"
     fi
 fi
 
@@ -38,8 +38,8 @@ fi
 # The live ISO's pacman.conf carries a [maze-aur] repo whose Server is a file://
 # path on the BUILD host (…/MazeLinux/localrepo). On the installed target that
 # path does not exist, so the entry is dead weight — but worse, it keeps shadowing
-# the curated third-party AUR apps (upscayl-bin, joplin-bin,
-# session-desktop-bin, paru, …): while those names still resolve to a
+# the curated third-party AUR apps (joplin-bin,
+# onlyoffice-bin, paru, …): while those names still resolve to a
 # sync repo, pacman treats them as native packages and `paru -Syu` — which only
 # reconciles *foreign* (`pacman -Qm`) packages against the AUR — never offers their
 # updates. Dropping the section makes them foreign again so paru keeps them current

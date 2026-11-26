@@ -7,6 +7,9 @@
 # 10) Install Maze's own applications from the [mazelinux] repo (fast, reliable).
 install_maze_repo_apps
 
+# 10b) The VPN chosen on the Options page (Mullvad / Proton / both / none).
+install_vpn_apps
+
 # THE REAL GAP, and it is not about groups at all.
 #
 # unpackfs copies the live filesystem onto the target — including

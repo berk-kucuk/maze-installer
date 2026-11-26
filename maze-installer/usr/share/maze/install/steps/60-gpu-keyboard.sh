@@ -6,7 +6,14 @@
 
 # 3b) GPU: configure the NVIDIA proprietary driver if the installer added it ---
 NVIDIA_PARAMS=""
-if in_chroot pacman -Qq nvidia nvidia-dkms nvidia-open nvidia-open-dkms nvidia-lts 2>/dev/null | grep -q .; then
+# One package per query: `pacman -Qq a b c` exits 1 as soon as ANY name is not
+# installed, and with `pipefail` that failed the old `pacman -Qq a b c | grep -q .`
+# test even when one of them was — so this block never ran.
+_has_nvidia=0
+for _p in nvidia nvidia-dkms nvidia-open nvidia-open-lts nvidia-open-dkms nvidia-lts; do
+    if in_chroot pacman -Qq "${_p}" >/dev/null 2>&1; then _has_nvidia=1; break; fi
+done
+if [[ "${_has_nvidia}" -eq 1 ]]; then
     log "Configuring NVIDIA proprietary driver (modeset + early KMS)"
     cat > "${TARGET}/etc/modprobe.d/nvidia.conf" <<'EOF'
 # DRM kernel mode setting + framebuffer console handover (clean splash, no

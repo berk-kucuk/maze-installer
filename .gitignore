@@ -3,3 +3,6 @@
 *.pkg.tar.*
 *.log
 __pycache__/
+
+# Slide design drafts (large PNGs), kept locally only
+/design/calamares-slides/concepts*/

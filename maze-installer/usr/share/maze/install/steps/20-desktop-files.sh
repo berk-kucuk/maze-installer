@@ -17,7 +17,7 @@ log "Deploying Maze configuration to ${TARGET}"
 # 1) Applications come from two sources, both handled near the end of this
 #    script. Maze's OWN apps (entropy-shield, qlam, maze, ...) install from the
 #    official [mazelinux] pacman repo with 'pacman -S' (see install_maze_repo_apps).
-#    The third-party apps (joplin, upscayl, paru, ...) are prebuilt into the ISO
+#    The third-party apps (joplin, paru, ...) are prebuilt into the ISO
 #    and arrive with unpackfs; only the ones kept off the ISO (onlyoffice-bin,
 #    for size) — or missing from it — are built with makepkg and installed with
 #    pacman -U inside the target chroot, as the installer-created user. paru is

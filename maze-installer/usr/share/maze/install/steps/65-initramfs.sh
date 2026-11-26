@@ -88,6 +88,13 @@ if [[ -f "${mkconf}" ]]; then
             [[ -n "${_boot_gpu_drv}" ]] && break
         done
     fi
+    # The live medium always runs nouveau, so an NVIDIA panel reads "nouveau" here
+    # even when 58-nvidia-driver just installed the proprietary driver (60 then set
+    # NVIDIA_PARAMS). That machine boots nvidia — nouveau is blacklisted — so it
+    # takes the nvidia branch, not the one that keeps `kms`.
+    if [[ "${_boot_gpu_drv}" == nouveau && -n "${NVIDIA_PARAMS:-}" ]]; then
+        _boot_gpu_drv=nvidia
+    fi
     case "${_boot_gpu_drv}" in
         i915|xe|amdgpu|radeon)
             log "Early KMS: panel is on ${_boot_gpu_drv} — MODULES=(${_boot_gpu_drv}), no 'kms' hook (keeps dGPU firmware out of the UKI)"
