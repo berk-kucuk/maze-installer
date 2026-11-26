@@ -66,10 +66,29 @@ if [[ -n "${MAZE_SB_ESP}" ]]; then
             _d="${_d%/}"; printf '%s\n' "${_d##*/}"
         done | sort -V | tail -1
     )"
+    # A pinned default (Options page "LTS kernel by default", or the Kernel
+    # Switcher) is what maze-sb-sign puts in grubx64.efi — expect that kernel
+    # instead of the newest, the same rule maze-gpu-driver's check uses.
+    _pin=""
+    [[ -r "${TARGET}/etc/maze/kernel-default" ]] && _pin="$(tr -d '[:space:]' < "${TARGET}/etc/maze/kernel-default")"
+    if [[ -n "${_pin}" ]]; then
+        for _d in "${TARGET}"/usr/lib/modules/*/; do
+            [[ -f "${_d}vmlinuz" && "$(cat "${_d}pkgbase" 2>/dev/null)" == "${_pin}" ]] || continue
+            _d="${_d%/}"; _kver_installed="${_d##*/}"
+            log "Boot check: default kernel is pinned to ${_pin} (${_kver_installed})"
+            break
+        done
+    fi
     _grub_kver=""
     if [[ -f "${_grub}" ]]; then
-        _grub_kver="$(objcopy -O binary --only-section=.uname "${_grub}" /dev/stdout 2>/dev/null \
-                        | tr -d '\0' | tr -d '[:space:]')"
+        # Through a temp file: objcopy with /dev/stdout as its output fails with
+        # "Permission denied" depending on what stdout is, and an empty result
+        # here skipped the whole check.
+        _ut="$(mktemp)"
+        if objcopy -O binary --only-section=.uname "${_grub}" "${_ut}" 2>/dev/null; then
+            _grub_kver="$(tr -d '\0' < "${_ut}" | tr -d '[:space:]')"
+        fi
+        rm -f "${_ut}"
         if [[ -z "${_grub_kver}" ]]; then
             _grub_kver="$(grep -aoE '[0-9]+\.[0-9]+\.[0-9]+-arch[0-9]+-[0-9]+' "${_grub}" 2>/dev/null \
                             | sort -u | head -1)"

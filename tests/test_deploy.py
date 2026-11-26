@@ -559,6 +559,21 @@ class TestCmdlineAndInitramfs(DeployHarness):
         self.assertIn("MODULES=(i915)", mk)
         self.assertNotRegex(mk, r"HOOKS=\([^)]*\bkms\b")
 
+    def test_nouveau_panel_keeps_kms(self):
+        self.prepare(hooks="base udev autodetect microcode kms modconf keyboard block encrypt filesystems")
+        self.run_steps("65-initramfs", env={"MAZE_BOOT_GPU_DRV": "nouveau"})
+        self.assertRegex(self.read("etc/mkinitcpio.conf"), r"HOOKS=\([^)]*\bkms\b")
+
+    def test_nouveau_panel_with_the_installed_nvidia_driver_drops_kms(self):
+        # The live medium reports nouveau; 58-nvidia-driver installed nvidia.
+        self.prepare(hooks="base udev autodetect microcode kms modconf keyboard block encrypt filesystems")
+        self.cfg["installed"] = ["nvidia-open", "nvidia-utils"]
+        self.write("etc/modprobe.d/.keep", "")
+        self.run_steps("60-gpu-keyboard", "65-initramfs", env={"MAZE_BOOT_GPU_DRV": "nouveau"})
+        mk = self.read("etc/mkinitcpio.conf")
+        self.assertNotRegex(mk, r"HOOKS=\([^)]*\bkms\b")
+        self.assertRegex(mk, r"HOOKS=\([^)]*\bencrypt\b")
+
     def test_consolefont_is_dropped_without_a_console_font(self):
         # Calamares always adds it; with no FONT= it only prints a warning on
         # every UKI build.
@@ -731,6 +746,23 @@ class TestBootVerification(DeployHarness):
         self.assertIn("no keyfile inside the 1 boot image(s)", self.out)
         self.assertNotIn("could not be inspected", self.out)
 
+    def test_a_pinned_lts_boot_image_is_expected_not_warned(self):
+        # 72-default-kernel pinned linux-lts: grubx64.efi carries LTS while
+        # mainline is newer — that is the intended state, not "not the newest".
+        self.esp_image("boot/EFI/BOOT/grubx64.efi")
+        for kver, base in (("7.3.6-arch1-1", "linux"), ("6.18.65-1-lts", "linux-lts")):
+            self.write(f"usr/lib/modules/{kver}/pkgbase", base + "\n")
+            self.write(f"usr/lib/modules/{kver}/vmlinuz", "k\n")
+        self.write("etc/maze/kernel-default", "linux-lts\n")
+        self.write("var/lib/maze-secureboot/MOK.crt", "crt\n")
+        self.write("boot/EFI/BOOT/BOOTX64.EFI", "shim\n")
+        self.cfg["uname"] = "6.18.65-1-lts"
+        r = self.run_steps("26-secureboot-function", "96-verify-boot",
+                           extra_steps={"61-sb": '# @exports MAZE_SB_ESP ROOT_IS_LUKS\nMAZE_SB_ESP="/boot"\nROOT_IS_LUKS=0\n'})
+        self.assertIn("default kernel is pinned to linux-lts (6.18.65-1-lts)", self.out)
+        self.assertIn("grubx64.efi boots 6.18.65-1-lts — matches", self.out)
+        self.assertNotIn("is also installed", self.out)
+
     def test_boot_image_for_a_missing_kernel_fails_the_install(self):
         grub = self.esp_image("boot/EFI/BOOT/grubx64.efi")
         mods = self.target / "usr/lib/modules/7.1.0-arch1-1"
@@ -814,13 +846,178 @@ class TestOptionsPage(DeployHarness):
     def test_app_choice_reaches_the_aur_step(self):
         probe = 'log "AUR=${CURATED_AUR[*]} REMOVE=${MAZE_AUR_REMOVE[*]}"\n'
         self.run_steps(extra_steps={"50-probe": probe},
-                       env={"MAZE_OPTIONS": "opt-app-joplin-bin opt-app-upscayl-bin"})
-        self.assertIn("AUR=paru joplin-bin upscayl-bin REMOVE=onlyoffice-bin session-desktop-bin",
+                       env={"MAZE_OPTIONS": "opt-app-joplin-bin"})
+        self.assertIn("AUR=paru joplin-bin REMOVE=onlyoffice-bin",
                       self.out)
+
+    # --- NVIDIA proprietary driver (58-nvidia-driver) -----------------------
+
+    def nvidia(self, options="opt-nvidia-driver", device="0x2504", kernels=("linux", "linux-lts")):
+        pci = self.tmp / "pci"
+        shutil.rmtree(pci, ignore_errors=True)
+        d = pci / "0000:01:00.0"
+        d.mkdir(parents=True)
+        (d / "vendor").write_text("0x10de\n")
+        (d / "class").write_text("0x030000\n")
+        (d / "device").write_text(device + "\n")
+        for i, base in enumerate(kernels):
+            kver = f"7.0.{i}-arch1-1"
+            self.write(f"usr/lib/modules/{kver}/pkgbase", base + "\n")
+            self.write(f"usr/lib/modules/{kver}/vmlinuz", "k\n")
+        env = {"MAZE_PCI_DEVICES": str(pci)}
+        if options is not None:
+            env["MAZE_OPTIONS"] = options
+        r = self.run_steps("58-nvidia-driver", env=env)
+        self.assertEqual(r.returncode, 0, self.out)
+        return self.chroot_calls()
+
+    def test_nvidia_driver_installs_the_prebuilt_module_for_each_kernel(self):
+        calls = self.nvidia()
+        self.assertIn("pacman -S --noconfirm --needed nvidia-open nvidia-open-lts nvidia-utils", calls)
+        self.assertIn("pacman -S --noconfirm --needed lib32-nvidia-utils", calls)
+        self.assertFalse(any(c.startswith("pacman -Rns") for c in calls), calls)
+        # The keyring is set up before the first database refresh (real install:
+        # "Public keyring not found" made every -Sy here fail).
+        self.assertLess(calls.index("pacman-key --init"), calls.index("pacman -Sy --noconfirm"))
+        self.assertLess(calls.index("pacman-key --populate"), calls.index("pacman -Sy --noconfirm"))
+
+    def test_nvidia_driver_follows_a_single_lts_kernel(self):
+        calls = self.nvidia(kernels=("linux-lts",))
+        self.assertIn("pacman -S --noconfirm --needed nvidia-open-lts nvidia-utils", calls)
+
+    def test_nvidia_driver_is_off_unless_ticked(self):
+        for opts in ("opt-tor", None):
+            calls = self.nvidia(options=opts)
+            self.assertFalse(any("nvidia" in c for c in calls), (opts, calls))
+
+    def test_nvidia_driver_refuses_a_pre_turing_gpu(self):
+        calls = self.nvidia(device="0x1c82")          # GP107, Pascal
+        self.assertFalse(any("nvidia" in c for c in calls), calls)
+        self.assertIn("older than Turing", self.out)
+
+    def test_nvidia_driver_skips_a_kernel_with_no_prebuilt_module(self):
+        calls = self.nvidia(kernels=("linux", "linux-zen"))
+        self.assertFalse(any("nvidia" in c for c in calls), calls)
+        self.assertIn("maze-gpu-driver --nvidia", self.out)
+
+    def test_nvidia_driver_is_removed_again_when_no_module_exists(self):
+        self.cfg["installed"] = ["nvidia-open", "nvidia-utils"]
+        self.cfg["rc"] = {"modinfo": 1}
+        calls = self.nvidia(kernels=("linux",))
+        self.assertIn("pacman -Rns --noconfirm nvidia-open nvidia-utils", calls)
+
+    def test_nvidia_packages_are_configured_by_the_gpu_step(self):
+        # nvidia-open-lts alone must be recognised as "the installer added it".
+        self.write("etc/modprobe.d/.keep", "")
+        self.cfg["installed"] = ["nvidia-open-lts"]
+        r = self.run_steps("60-gpu-keyboard")
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertIn("blacklist nouveau", self.read("etc/modprobe.d/nvidia.conf"))
+
+    # --- Default kernel (72-default-kernel) ----------------------------------
+
+    def kernels(self):
+        for kver, base in (("7.3.5-arch1-1", "linux"), ("6.18.65-1-lts", "linux-lts")):
+            self.write(f"usr/lib/modules/{kver}/pkgbase", base + "\n")
+            self.write(f"usr/lib/modules/{kver}/vmlinuz", "k\n")
+
+    def test_lts_kernel_option_pins_linux_lts(self):
+        self.kernels()
+        r = self.run_steps("72-default-kernel", env={"MAZE_OPTIONS": "opt-kernel-lts"})
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertEqual(self.read("etc/maze/kernel-default"), "linux-lts\n")
+
+    def test_without_the_lts_option_nothing_is_pinned(self):
+        self.kernels()
+        for opts in ("opt-tor", None):
+            env = {"MAZE_OPTIONS": opts} if opts is not None else {}
+            env["MAZE_PCI_DEVICES"] = self.gpus("0x8086")
+            r = self.run_steps("72-default-kernel", env=env)
+            self.assertEqual(r.returncode, 0, self.out)
+            self.assertFalse((self.target / "etc/maze/kernel-default").exists(), opts)
+
+    def gpus(self, *vendors):
+        pci = self.tmp / "pci-gpus"
+        shutil.rmtree(pci, ignore_errors=True)
+        for i, v in enumerate(vendors):
+            d = pci / f"0000:0{i}:00.0"
+            d.mkdir(parents=True)
+            (d / "vendor").write_text(v + "\n")
+            (d / "class").write_text("0x030000\n")
+            (d / "device").write_text("0x2d05\n")
+        # a non-display NVIDIA device (audio) must not count as a GPU
+        d = pci / "0000:09:00.1"
+        d.mkdir(parents=True)
+        (d / "vendor").write_text("0x10de\n")
+        (d / "class").write_text("0x040300\n")
+        return str(pci)
+
+    def test_nvidia_only_desktop_on_nouveau_defaults_to_lts(self):
+        self.kernels()
+        r = self.run_steps("72-default-kernel",
+                           env={"MAZE_OPTIONS": "opt-tor", "MAZE_PCI_DEVICES": self.gpus("0x10de")})
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertEqual(self.read("etc/maze/kernel-default"), "linux-lts\n")
+        self.assertIn("NVIDIA is the only GPU", self.out)
+
+    def test_nvidia_with_an_igpu_keeps_mainline(self):
+        self.kernels()
+        for other in ("0x8086", "0x1002"):            # Intel / AMD iGPU (or any second GPU)
+            r = self.run_steps("72-default-kernel",
+                               env={"MAZE_OPTIONS": "", "MAZE_PCI_DEVICES": self.gpus("0x10de", other)})
+            self.assertEqual(r.returncode, 0, self.out)
+            self.assertFalse((self.target / "etc/maze/kernel-default").exists(), other)
+
+    def test_amd_or_intel_only_keeps_mainline(self):
+        self.kernels()
+        r = self.run_steps("72-default-kernel", env={"MAZE_PCI_DEVICES": self.gpus("0x1002")})
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertFalse((self.target / "etc/maze/kernel-default").exists())
+
+    def test_nvidia_only_with_the_proprietary_driver_keeps_mainline(self):
+        # 60-gpu-keyboard sets NVIDIA_PARAMS when nvidia is installed; 72 reads it.
+        self.kernels()
+        self.write("etc/modprobe.d/.keep", "")
+        self.cfg["installed"] = ["nvidia-open", "nvidia-open-lts", "nvidia-utils"]
+        r = self.run_steps("60-gpu-keyboard", "72-default-kernel",
+                           env={"MAZE_OPTIONS": "opt-nvidia-driver", "MAZE_PCI_DEVICES": self.gpus("0x10de")})
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertFalse((self.target / "etc/maze/kernel-default").exists(), self.out)
 
     def test_without_the_page_the_aur_list_is_as_before(self):
         self.run_steps(extra_steps={"50-probe": 'log "AUR=${CURATED_AUR[*]} REMOVE=${MAZE_AUR_REMOVE[*]:-}"\n'})
         self.assertIn("AUR=paru onlyoffice-bin REMOVE=\n", self.out + "\n")
+
+    def vpn(self, options):
+        r = self.run_steps(extra_steps={"50-probe": "install_vpn_apps\n"}, env={"MAZE_OPTIONS": options})
+        self.assertEqual(r.returncode, 0, self.out)
+        return self.chroot_calls()
+
+    def test_no_vpn_is_installed_unless_ticked(self):
+        calls = self.vpn("opt-tor")
+        self.assertFalse(any("vpn" in c for c in calls), calls)
+        self.assertIn("No VPN selected", self.out)
+
+    def test_mullvad_installs_app_and_daemon_and_enables_the_service(self):
+        calls = self.vpn("opt-vpn-mullvad")
+        self.assertIn("pacman -S --noconfirm --needed mullvad-vpn mullvad-vpn-daemon", calls)
+        self.assertIn("systemctl enable mullvad-daemon.service", calls)
+        self.assertFalse(any("proton" in c for c in calls), calls)
+
+    def test_proton_installs_the_gtk_app_only(self):
+        calls = self.vpn("opt-vpn-proton")
+        self.assertIn("pacman -S --noconfirm --needed proton-vpn-gtk-app", calls)
+        self.assertFalse(any("mullvad" in c for c in calls), calls)
+
+    def test_both_vpns_can_be_ticked(self):
+        calls = self.vpn("opt-vpn-mullvad opt-vpn-proton")
+        self.assertIn("pacman -S --noconfirm --needed mullvad-vpn mullvad-vpn-daemon proton-vpn-gtk-app", calls)
+
+    def test_a_failed_vpn_install_is_only_a_warning(self):
+        self.cfg["rc"] = {"pacman-S": 1}
+        calls = self.vpn("opt-vpn-proton")
+        self.assertIn("could not install the VPN apps", self.out)
+        self.assertNotIn("systemctl enable mullvad-daemon.service", calls)
 
     def test_mirrors_are_left_alone_when_ranking_fails(self):
         self.write("etc/pacman.d/mirrorlist", "Server = https://old.example/$repo/os/$arch\n")

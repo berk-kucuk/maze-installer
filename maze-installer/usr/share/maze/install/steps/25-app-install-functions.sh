@@ -67,6 +67,48 @@ install_maze_repo_apps() {
     return 0
 }
 
+# The VPN apps ticked on the Options page (both off by default; without the
+# page, none). All three packages are in Arch's [extra]. Mullvad's daemon is a
+# system service that must be running for the app to connect, so it is enabled
+# here; Proton's daemon is started on demand over D-Bus. Best-effort: a VPN that
+# could not be installed is a warning, never a failed install.
+install_vpn_apps() {
+    local pkgs=() _p _avail=() _try
+    maze_option vpn-mullvad off && pkgs+=(mullvad-vpn mullvad-vpn-daemon)
+    maze_option vpn-proton off && pkgs+=(proton-vpn-gtk-app)
+    if [[ ${#pkgs[@]} -eq 0 ]]; then
+        log "No VPN selected"
+        return 0
+    fi
+    log "Installing the selected VPN apps: ${pkgs[*]}"
+    if ! sync_upgrade_target; then
+        warn "skipping the VPN install (install later with: sudo pacman -S ${pkgs[*]})"
+        return 0
+    fi
+    for _p in "${pkgs[@]}"; do
+        if in_chroot pacman -Si "${_p}" >/dev/null 2>&1; then
+            _avail+=("${_p}")
+        else
+            warn "VPN package '${_p}' not found in synced repos — skipping"
+        fi
+    done
+    [[ ${#_avail[@]} -gt 0 ]] || return 0
+    for _try in 1 2 3; do
+        if in_chroot pacman -S --noconfirm --needed "${_avail[@]}"; then
+            log "VPN apps installed: ${_avail[*]}"
+            if [[ " ${_avail[*]} " == *" mullvad-vpn-daemon "* ]]; then
+                in_chroot systemctl enable mullvad-daemon.service >/dev/null 2>&1 \
+                    || warn "could not enable mullvad-daemon.service (enable it with: sudo systemctl enable --now mullvad-daemon)"
+            fi
+            return 0
+        fi
+        warn "VPN install failed (attempt ${_try}/3); retrying in 5s"
+        sleep 5
+    done
+    warn "could not install the VPN apps (install later with: sudo pacman -S ${_avail[*]})"
+    return 0
+}
+
 # The actual AUR build is the slowest, most failure-prone step (large downloads,
 # building as the user), so it is deferred to the very END of this script via the
 # function below. That way the fast, critical desktop config — Maze Plymouth
