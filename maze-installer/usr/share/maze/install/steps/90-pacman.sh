@@ -38,8 +38,8 @@ fi
 # The live ISO's pacman.conf carries a [maze-aur] repo whose Server is a file://
 # path on the BUILD host (…/MazeLinux/localrepo). On the installed target that
 # path does not exist, so the entry is dead weight — but worse, it keeps shadowing
-# the curated third-party AUR apps (joplin-bin,
-# onlyoffice-bin, paru, …): while those names still resolve to a
+# the curated third-party AUR apps
+# (onlyoffice-bin, paru, …): while those names still resolve to a
 # sync repo, pacman treats them as native packages and `paru -Syu` — which only
 # reconciles *foreign* (`pacman -Qm`) packages against the AUR — never offers their
 # updates. Dropping the section makes them foreign again so paru keeps them current

@@ -65,19 +65,17 @@ maze_option() {
 # paru-bin, which breaks after a pacman soname bump).
 #
 # onlyoffice-bin is deliberately kept OFF the ISO for size, so it is the one
-# app actually downloaded and built during the install. joplin-bin is
-# prebuilt on the ISO and arrives with unpackfs; listing them costs nothing (the AUR step skips what is
-# installed) and builds them if an ISO ever lacks one.
+# app actually downloaded and built during the install. (Joplin was dropped
+# from Maze in 2.3.0-5: no longer on the ISO, never installed.)
 #
-# Each one can be unticked on the Options page: it is then neither built nor
-# kept — 94-aur removes the copy unpackfs brought (MAZE_AUR_REMOVE). Without
-# the page: paru + onlyoffice-bin, exactly as before.
+# It can be unticked on the Options page: it is then neither built nor kept
+# (MAZE_AUR_REMOVE). Without the page: paru + onlyoffice-bin, as before.
 CURATED_AUR=(paru)
 MAZE_AUR_REMOVE=()
 if [[ -z "${MAZE_OPTIONS+x}" ]]; then
     CURATED_AUR+=(onlyoffice-bin)
 else
-    for _app in onlyoffice-bin joplin-bin; do
+    for _app in onlyoffice-bin; do
         if maze_option "app-${_app}" on; then
             CURATED_AUR+=("${_app}")
         else

@@ -35,19 +35,53 @@ if [[ -n "${MAZE_SB_ESP}" ]]; then
     _esp_dir="${TARGET}${MAZE_SB_ESP}"
     _shim="${_esp_dir}/EFI/BOOT/BOOTX64.EFI"
     _grub="${_esp_dir}/EFI/BOOT/grubx64.efi"
+    # maze-secureboot >= 3.0 (26-secureboot-function writes layout=maze):
+    # shim and the MOK-signed boot menu (systemd-boot) live in \EFI\maze, and
+    # the image to check is the UKI of the menu's default kernel.
+    _menu=""
+    if [[ "$(tr -d '[:space:]' < "${TARGET}/var/lib/maze-secureboot/layout" 2>/dev/null)" == maze ]]; then
+        _shim="${_esp_dir}/EFI/maze/shimx64.efi"
+        _menu="${_esp_dir}/EFI/maze/grubx64.efi"
+        _dk="$(tr -d '[:space:]' < "${_esp_dir}/EFI/maze/default-kernel" 2>/dev/null)"
+        _grub="${_esp_dir}/EFI/Linux/(no image for the default kernel ${_dk:-?})"
+        if [[ -n "${_dk}" ]]; then
+            for _f in "${_esp_dir}"/EFI/Linux/*-"${_dk}".efi "${_esp_dir}"/EFI/Linux/*-"${_dk}"+*.efi; do
+                [[ -f "${_f}" ]] && { _grub="${_f}"; break; }
+            done
+        fi
+    fi
     _sb_status_file="${TARGET}/var/lib/maze-secureboot/SIGNING-STATUS.txt"
     _sb_ok=1
     _sb_reason=""
 
     [[ -r "${_sb_crt}" ]] || { _sb_ok=0; _sb_reason="no MOK certificate was generated"; }
     if [[ "${_sb_ok}" -eq 1 ]]; then
-        [[ -f "${_shim}" ]] || { _sb_ok=0; _sb_reason="shim (BOOTX64.EFI) was not installed to the ESP"; }
+        [[ -f "${_shim}" ]] || { _sb_ok=0; _sb_reason="shim (${_shim#"${_esp_dir}"/}) was not installed to the ESP"; }
+    fi
+    if [[ "${_sb_ok}" -eq 1 && -n "${_menu}" ]]; then
+        [[ -f "${_menu}" ]] || { _sb_ok=0; _sb_reason="the boot menu (EFI/maze/grubx64.efi) was never produced"; }
     fi
     if [[ "${_sb_ok}" -eq 1 ]]; then
-        [[ -f "${_grub}" ]] || { _sb_ok=0; _sb_reason="grubx64.efi (the signed UKI) was never produced"; }
+        [[ -f "${_grub}" ]] || { _sb_ok=0; _sb_reason="the signed UKI of the default kernel (${_grub#"${_esp_dir}"/}) was never produced"; }
     fi
-    if [[ "${_sb_ok}" -eq 1 ]] && ! sbverify --cert "${_sb_crt}" "${_grub}" >/dev/null 2>&1; then
-        _sb_ok=0; _sb_reason="grubx64.efi exists but does NOT verify against the MOK certificate"
+    # The strict test from maze-secureboot (sbcheck.sh): `sbverify --cert`
+    # alone also accepts images signed by a foreign key with an intermediate CA.
+    _sb_sig_ok() {
+        # MAZE_SBCHECK_LIB: the tests point it away (their images are fakes).
+        local lib="${MAZE_SBCHECK_LIB:-/usr/lib/maze-secureboot/sbcheck.sh}"
+        [[ -n "${MAZE_SBCHECK_LIB:-}" || -r "${lib}" ]] || lib="${TARGET}/usr/lib/maze-secureboot/sbcheck.sh"
+        if [[ -r "${lib}" ]]; then
+            # shellcheck source=/dev/null
+            ( . "${lib}"; maze_signed_by "$2" "$1" )
+        else
+            sbverify --cert "$1" "$2" >/dev/null 2>&1
+        fi
+    }
+    if [[ "${_sb_ok}" -eq 1 && -n "${_menu}" ]] && ! _sb_sig_ok "${_sb_crt}" "${_menu}"; then
+        _sb_ok=0; _sb_reason="the boot menu (EFI/maze/grubx64.efi) does NOT verify against the MOK certificate"
+    fi
+    if [[ "${_sb_ok}" -eq 1 ]] && ! _sb_sig_ok "${_sb_crt}" "${_grub}"; then
+        _sb_ok=0; _sb_reason="${_grub#"${_esp_dir}"/} exists but does NOT verify against the MOK certificate"
     fi
 
     # --- Does grubx64.efi boot the kernel that is actually installed? --------
@@ -96,14 +130,14 @@ if [[ -n "${MAZE_SB_ESP}" ]]; then
     fi
 
     if [[ -z "${_kver_installed}" || -z "${_grub_kver}" ]]; then
-        warn "Boot check: could not compare grubx64.efi against the installed kernel (skipped)"
+        warn "Boot check: could not compare the boot image against the installed kernel (skipped)"
     elif [[ "${_grub_kver}" == "${_kver_installed}" ]]; then
-        log "Boot check: grubx64.efi boots ${_grub_kver} — matches the installed kernel"
+        log "Boot check: ${_grub##*/} boots ${_grub_kver} — matches the installed kernel"
     elif [[ -d "${TARGET}/usr/lib/modules/${_grub_kver}" ]]; then
         # Mismatched, but the kernel it boots IS installed — the machine comes up,
         # just on an older kernel than the one this install put down. Worth saying,
         # not worth alarming about.
-        warn "Boot check: grubx64.efi boots ${_grub_kver}, but ${_kver_installed} is also installed."
+        warn "Boot check: ${_grub##*/} boots ${_grub_kver}, but ${_kver_installed} is also installed."
         warn "  The system will boot (that kernel's modules are present), just not on the newest kernel."
         warn "  To move it forward: kernel-install add ${_kver_installed} /usr/lib/modules/${_kver_installed}/vmlinuz"
     else
@@ -143,7 +177,7 @@ BOOTSTATUS
     fi
 
     if [[ "${_sb_ok}" -eq 1 ]]; then
-        log "Secure Boot: VERIFIED — grubx64.efi is validly signed (ESP=${MAZE_SB_ESP})"
+        log "Secure Boot: VERIFIED — ${_menu:+the boot menu and }${_grub##*/} validly signed (ESP=${MAZE_SB_ESP})"
         rm -f "${_sb_status_file}" 2>/dev/null || true
     else
         warn "=================================================================="
@@ -193,6 +227,12 @@ if [[ "${ROOT_IS_LUKS}" -eq 1 ]] && is_uefi; then
         # grubx64.efi* also matches the .maze-kver label files next to the
         # images; only PE executables (starting with "MZ") are boot images.
         [[ "$(head -c 2 "${_img}" 2>/dev/null)" == MZ ]] || continue
+        # Boot menu layout (maze-secureboot >= 3.0): EFI/BOOT/grubx64.efi is
+        # the copy of systemd-boot, a loader with no kernel or initrd inside.
+        if [[ "${_img}" == */EFI/BOOT/grubx64.efi ]] \
+           && [[ "$(tr -d '[:space:]' < "${TARGET}/var/lib/maze-secureboot/layout" 2>/dev/null)" == maze ]]; then
+            continue
+        fi
         _ird="$(mktemp)"
         _list=""
         if objcopy -O binary --only-section=.initrd "${_img}" "${_ird}" 2>/dev/null \

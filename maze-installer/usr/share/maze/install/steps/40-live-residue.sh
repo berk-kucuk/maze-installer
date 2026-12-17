@@ -96,7 +96,7 @@ rm -f "${TARGET}/etc/motd" 2>/dev/null || true
 # ...and replace it with one that documents the UPDATE MODEL, because this is the
 # single most surprising thing about the installed system.
 #
-# The third-party desktop apps (Joplin, ONLYOFFICE) come
+# The third-party desktop apps (ONLYOFFICE, paru) come
 # from the AUR: they were built into Maze's build-time local
 # repo and copied here by unpackfs, and that repo is deliberately dropped from
 # this machine's pacman.conf (its Server is a build-host file:// path). So pacman
@@ -112,7 +112,7 @@ cat > "${TARGET}/etc/motd" <<'TARGETMOTD'
   Updating this system:
     sudo pacman -Syu     official repos + [mazelinux]  (system, Maze packages)
     paru -Syu            the above PLUS the AUR desktop apps
-                         (Joplin, ONLYOFFICE, ...)
+                         (ONLYOFFICE, paru, ...)
 
   The AUR apps are not in any pacman repo, so `pacman -Syu` alone will never
   update them. Use `paru -Syu` for a full update.
@@ -133,6 +133,10 @@ rm -f "${TARGET}/etc/systemd/logind.conf.d/do-not-suspend.conf" 2>/dev/null || t
 #     medium, WRONG for an installed system): left in place it silently wipes
 #     the journal on every reboot, so auditing/troubleshooting history is lost.
 #     Remove it so journald reverts to its persistent default (auto).
+# Live-only short stop timeouts (so "Restart" from the live session is quick).
+rm -f "${TARGET}/etc/systemd/user.conf.d/10-maze-live-shutdown.conf" \
+      "${TARGET}/etc/systemd/system/user@.service.d/10-maze-live-shutdown.conf" 2>/dev/null || true
+rmdir "${TARGET}/etc/systemd/user.conf.d" "${TARGET}/etc/systemd/system/user@.service.d" 2>/dev/null || true
 rm -f "${TARGET}/etc/systemd/journald.conf.d/volatile-storage.conf" 2>/dev/null || true
 rmdir "${TARGET}/etc/systemd/journald.conf.d" 2>/dev/null || true
 # 5e. The archiso resolved drop-in enables MulticastDNS — fine on a throwaway

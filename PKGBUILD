@@ -11,8 +11,8 @@
 # current locations so the package is a drop-in for the airootfs files.
 
 pkgname=maze-installer
-pkgver=2.2.0
-pkgrel=25
+pkgver=2.3.0
+pkgrel=13
 pkgdesc="Maze Linux Calamares installer — launcher, config, branding and deploy-to-target logic"
 arch=('any')
 url="https://mazelinux.com.tr"
@@ -42,6 +42,8 @@ package() {
   chmod 755 "${pkgdir}/usr/local/bin/maze-calamares"
   chmod 755 "${pkgdir}/usr/share/maze/install/deploy-to-target.sh"
   chmod 755 "${pkgdir}/usr/share/maze/install/preflight.py"
+  chmod 755 "${pkgdir}/usr/share/maze/install/sb-enroll-notice"
+  chmod 755 "${pkgdir}/usr/share/maze/install/sb-enroll-guide.py"
   chmod 755 "${pkgdir}/usr/local/share/maze/calamares-mount-api.sh"
   chmod 755 "${pkgdir}/usr/local/share/maze/calamares-strip-keyfile.sh"
 }

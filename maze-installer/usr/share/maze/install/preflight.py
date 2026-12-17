@@ -144,6 +144,12 @@ def scan(run=_run):
         path = d.get("path") or ""
         if live and ("/dev/" + (d.get("pkname") or "")) == live:
             continue
+        # Loop devices are images, never install targets: booted from a DVD
+        # drive (or a VM's virtual one) the live ISO's own partitions appear on
+        # a partitioned loop device, and its 283 MB ESP was then reported as
+        # "too small for Maze". Calamares does not offer loop devices either.
+        if (d.get("pkname") or "").startswith("loop") or path.startswith("/dev/loop"):
+            continue
         ptype = (d.get("parttype") or "").lower()
         fstype = (d.get("fstype") or "").lower()
         size = int(d.get("size") or 0)

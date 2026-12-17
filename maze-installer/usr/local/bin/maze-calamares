@@ -72,4 +72,10 @@ if [[ -r "${_preflight}" ]] && command -v python3 >/dev/null 2>&1; then
     [[ $? -eq 10 ]] && exit 0
 fi
 
-exec calamares -d
+# Not exec: after Calamares closes, tell the user about the Secure Boot key
+# screen of the first boot (shown only when the install staged one, and only
+# once — "Restart now" shows it from finished.conf's restartNowCommand instead).
+calamares -d
+rc=$?
+/usr/share/maze/install/sb-enroll-notice || true
+exit "${rc}"

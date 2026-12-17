@@ -1,9 +1,11 @@
 # @library    sourced at the start of every step (idempotent)
 
-# Secure Boot (shim + per-machine MOK):
-#   firmware -> shim (Microsoft-signed, \EFI\BOOT\BOOTX64.EFI)
-#            -> grubx64.efi = the Unified Kernel Image (kernel + initramfs +
-#               cmdline) signed with this machine's MOK.
+# Secure Boot (shim + per-machine MOK), maze-secureboot >= 3.0:
+#   firmware ("Maze Linux" -> \EFI\maze\shimx64.efi, Microsoft-signed shim)
+#            -> \EFI\maze\grubx64.efi = systemd-boot signed with this machine's MOK
+#            -> \EFI\Linux\*.efi = one Unified Kernel Image per installed kernel
+#               (kernel + initramfs + cmdline), MOK-signed, with boot counting.
+# \EFI\BOOT carries the same shim + menu as the removable fallback.
 # A per-machine key is generated (private half never leaves the target), shim is
 # taken from the live system (shim-signed is AUR, preinstalled on the live ISO),
 # the UKI is signed by maze-sb-sign, and a pacman hook + .path unit keep it
@@ -79,7 +81,7 @@ setup_secure_boot() {
     #    the `maze-secureboot` package (pulled in by maze-meta, so unpackfs has
     #    already put it on the target):
     #
-    #      /usr/bin/maze-sb-sign                                 sign the UKI as grubx64.efi
+    #      /usr/bin/maze-sb-sign                                 sign the boot menu + UKIs, firmware entries
     #      /usr/bin/maze-kernel-install-add                      run `kernel-install add`
     #      /usr/share/libalpm/hooks/85-maze-kernel-install.hook  rebuild on kernel upgrade
     #      /usr/share/libalpm/hooks/zz-maze-secureboot.hook      belt-and-suspenders re-sign
@@ -117,7 +119,52 @@ setup_secure_boot() {
     # undo any mask an older Maze install left behind.
     in_chroot systemctl unmask systemd-boot-update.service >/dev/null 2>&1 || true
 
-    # 3) Sign now (explicit ESP — bootctl is unreliable in the install chroot).
+    # 3) The ESP of a new install: \EFI\maze with the boot menu. Said
+    #    explicitly — a reused ESP can still hold a previous Maze install's
+    #    EFI/maze-recovery, which would otherwise read as the pre-3.0 layout.
+    printf 'maze\n' > "${keydir}/layout"; chmod 600 "${keydir}/layout"
+    rm -f "${keydir}/layout-pending" "${keydir}/layout-rejected"
+
+    #    The removable path \EFI\BOOT is ours to fill when it is empty, or
+    #    holds what Calamares' `bootctl install` just put there (an UNSIGNED
+    #    systemd-boot, which can never start with Secure Boot on), or a shim
+    #    from an earlier Maze. Anything else belongs to another system on a
+    #    shared ESP and is left alone; the "Maze Linux" entry starts \EFI\maze.
+    local _eb="${esp_abs}/EFI/BOOT" _ebx
+    _ebx="${_eb}/BOOTX64.EFI"
+    if [[ ! -e "${_ebx}" ]] \
+       || cmp -s "${_ebx}" "${TARGET}/usr/lib/systemd/boot/efi/systemd-bootx64.efi" \
+       || cmp -s "${_ebx}" "${live_shim}" \
+       || cmp -s "${_ebx}" "${keydir}/shimx64.efi"; then
+        mkdir -p "${_eb}" && : > "${_eb}/.maze"
+    else
+        log "Secure Boot: ${esp_rel}/EFI/BOOT belongs to another system; Maze starts from \\EFI\\maze only"
+    fi
+
+    #    Earlier "Maze Linux" entries pointing at a partition that no longer
+    #    exists go first. Without this every reinstall on the same machine left
+    #    another identical line in the firmware boot menu — a box installed four
+    #    times showed four "Maze Linux" entries, three aimed at partitions the
+    #    reinstall had just wiped. Only dead ones go: an entry whose partition
+    #    is still present may belong to another Maze install the user still boots.
+    local _live_guids _bn _bguid
+    _live_guids="$(lsblk -rno PARTUUID 2>/dev/null | tr 'A-Z' 'a-z' | grep . || true)"
+    if [[ -n "${_live_guids}" ]]; then
+        while read -r _bn _bguid; do
+            [[ -n "${_bn}" ]] || continue
+            grep -Fxq "${_bguid}" <<<"${_live_guids}" && continue
+            in_chroot efibootmgr --bootnum "${_bn}" --delete-bootnum >/dev/null 2>&1 \
+                && log "Secure Boot: removed stale 'Maze Linux' entry Boot${_bn} (its partition is gone)" \
+                || true
+        done < <(in_chroot efibootmgr -v 2>/dev/null \
+                   | grep -E '^Boot[0-9A-Fa-f]{4}\*? +Maze Linux\b' \
+                   | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1 \2/p' \
+                   | tr 'A-Z' 'a-z')
+    fi
+
+    # 4) Sign now (explicit ESP — bootctl is unreliable in the install chroot).
+    #    maze-sb-sign also writes the firmware entries: "Maze Linux" first in
+    #    BootOrder, and "Maze Linux (no shim, Secure Boot off)".
     if in_chroot /usr/bin/maze-sb-sign --force-bootloader "${esp_rel}"; then
         MAZE_SB_ESP="${esp_rel}"
     else
@@ -125,42 +172,21 @@ setup_secure_boot() {
         MAZE_SB_ESP="${esp_rel}"
     fi
 
-    # 4) NVRAM entry pointing at shim (best-effort; the removable
-    #    /EFI/BOOT/BOOTX64.EFI fallback covers most firmware incl. OVMF VMs).
-    local espdev disk="" partn=""
+    local espdev
     espdev="$(findmnt -no SOURCE "${esp_abs}" 2>/dev/null || true)"
-    if [[ -n "${espdev}" ]]; then
-        if [[ "${espdev}" =~ ^(/dev/.*[0-9])p([0-9]+)$ ]]; then      # nvme/mmcblk
-            disk="${BASH_REMATCH[1]}"; partn="${BASH_REMATCH[2]}"
-        elif [[ "${espdev}" =~ ^(/dev/.*[a-z])([0-9]+)$ ]]; then     # sd/vd
-            disk="${BASH_REMATCH[1]}"; partn="${BASH_REMATCH[2]}"
-        fi
-        if [[ -n "${disk}" && -n "${partn}" ]]; then
-            # Remove any earlier "Maze Linux" entry pointing at a partition that
-            # no longer exists before adding this one. Without this every
-            # reinstall on the same machine left another identical line in the
-            # firmware boot menu — a box installed four times showed four "Maze
-            # Linux" entries, three of them aimed at partitions the reinstall had
-            # just wiped. Only dead ones go: an entry whose partition is still
-            # present may belong to another Maze install the user still boots.
-            local _live_guids _bn _bguid
-            _live_guids="$(lsblk -rno PARTUUID 2>/dev/null | tr 'A-Z' 'a-z' | grep . || true)"
-            if [[ -n "${_live_guids}" ]]; then
-                while read -r _bn _bguid; do
-                    [[ -n "${_bn}" ]] || continue
-                    grep -Fxq "${_bguid}" <<<"${_live_guids}" && continue
-                    in_chroot efibootmgr --bootnum "${_bn}" --delete-bootnum >/dev/null 2>&1 \
-                        && log "Secure Boot: removed stale 'Maze Linux' entry Boot${_bn} (its partition is gone)" \
-                        || true
-                done < <(in_chroot efibootmgr -v 2>/dev/null \
-                           | grep -E '^Boot[0-9A-Fa-f]{4}\*? +Maze Linux\b' \
-                           | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1 \2/p' \
-                           | tr 'A-Z' 'a-z')
-            fi
-
-            in_chroot efibootmgr --create --disk "${disk}" --part "${partn}" \
-                --label "Maze Linux" --loader '\EFI\BOOT\BOOTX64.EFI' --unicode >/dev/null 2>&1 \
-                || warn "Secure Boot: NVRAM entry not created (relying on removable fallback)"
+    #    Normally maze-sb-sign wrote it. When that run failed, the entry is
+    #    made here, so an ESP shared with another system (where \EFI\BOOT is
+    #    not ours and holds no Maze copy) still leaves a way to start Maze.
+    #    Exact label: "Maze Linux (no shim, ...)" must not count as it.
+    if ! in_chroot efibootmgr -v 2>/dev/null | grep -Eq $'^Boot[0-9A-Fa-f]{4}\\*? +Maze Linux(\t|$)'; then
+        local _pn=""
+        [[ -n "${espdev}" ]] && _pn="$(lsblk -rno PARTN "${espdev}" 2>/dev/null | head -1)"
+        if [[ -s "${esp_abs}/EFI/maze/shimx64.efi" && -n "${_pn}" ]] \
+           && in_chroot efibootmgr --quiet --create --disk "$(lsblk -rno PKNAME "${espdev}" 2>/dev/null | head -1 | sed 's|^|/dev/|')" \
+                --part "${_pn}" --label "Maze Linux" --loader '\EFI\maze\shimx64.efi' >/dev/null 2>&1; then
+            log "Secure Boot: created the 'Maze Linux' firmware entry (\\EFI\\maze\\shimx64.efi)"
+        else
+            warn "Secure Boot: no 'Maze Linux' firmware entry (relying on the removable fallback \\EFI\\BOOT)"
         fi
     fi
 
@@ -171,7 +197,8 @@ setup_secure_boot() {
     # signed by nobody, and even a MOK signature would not help because MOK is only
     # honoured when shim is in the chain. Delete every such entry so the firmware
     # can only boot through shim (our "Maze Linux" entry, or the removable
-    # \EFI\BOOT\BOOTX64.EFI fallback — both are shim).
+    # \EFI\BOOT\BOOTX64.EFI fallback — both are shim). The signed copy in
+    # \EFI\maze is a different path and is not matched.
     # Newer bootctl creates TWO entries: "Linux Boot Manager" -> systemd-bootx64.efi
     # and "Fallback Linux Boot Manager" -> systemd-boot-fallbackx64.efi. The old
     # pattern here only matched the first; a real install kept the fallback one
@@ -207,16 +234,25 @@ key unique to this computer. The key's certificate must be enrolled once. There
 is NO password — enrollment requires physical presence (you confirm it at the
 firmware-level MokManager menu on the next boot).
 
-On the FIRST reboot the boot loader is not trusted yet, so a blue "Verification
-failed" / "MOK Management" (MokManager) screen appears. Do this once:
+On the FIRST start with Secure Boot on, the boot image is not trusted yet, so a
+blue screen appears. It is expected, not an error. Do this once:
 
-  1. Choose "Enroll key from disk"
-  2. Select the EFI system partition volume, then the file:  MOK.cer
-  3. Confirm / "Continue", then "Yes" to enroll
-  4. Reboot
+  1. Remove the Maze USB stick (it carries a different MOK.cer).
+  2. "Verification failed" -> press OK.
+  3. "Press any key to perform MOK management" -> press a key. The screen
+     waits for you; there is no countdown.
+  4. With the arrow keys choose "Enroll key from disk", then Enter.
+  5. Pick this disk's boot partition (labelled MAZE_SYSTEM — not MAZE_USB,
+     which is the install stick — or the partition
+     your other system already used), then the file:  MOK.cer
+  6. "Continue" -> "Yes" -> "Reboot".
 
 After that the system boots normally with Secure Boot enabled. Factory/Windows
-keys are left untouched; kernel updates are re-signed automatically.
+keys are left untouched; kernel updates are re-signed automatically. If
+anything goes wrong, Maze always starts with Secure Boot turned off in the
+firmware, and from the running system this stages the same enrolment:
+
+  sudo mokutil --import /var/lib/maze-secureboot/MOK.cer
 
 Certificate:  /var/lib/maze-secureboot/MOK.cer  (also at the ESP root /MOK.cer)
 Check status:  mokutil --sb-state
@@ -272,6 +308,79 @@ To be protected against that too, re-install Maze with disk encryption.
 SBPLAIN
     fi
 
+    # 7) Make the first-boot enrolment hard to get wrong. Only when this
+    #    firmware has Secure Boot ON: with it off there is no blue screen, and
+    #    nothing here should touch NVRAM for a screen that never appears.
+    if sb_enabled_live; then
+        prepare_first_boot_enrolment "${espdev}"
+    else
+        log "Secure Boot is off in this firmware: no MokManager screen on the first boot (enroll later if you turn it on: see ENROLLMENT.txt)"
+    fi
+
     log "Secure Boot configured. Enroll MOK.cer via MokManager on first boot (no password)."
+}
+
+# Is Secure Boot enforced by the firmware we are running on? Same machine as the
+# target, so this is also what the first boot will see.
+sb_enabled_live() {
+    local v="${MAZE_EFIVARS_DIR:-/sys/firmware/efi/efivars}/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    [[ -r "${v}" ]] || return 1
+    [[ "$(od -An -tu1 -j4 -N1 "${v}" 2>/dev/null | tr -d '[:space:]')" == 1 ]]
+}
+
+# Everything that makes the first boot's MokManager screen easy, all of it
+# best-effort (a failure only means the old, harder screen):
+#   * no countdown: MokManager waits for a key instead of booting on after 10 s
+#     (the most common way to miss the screen and end up in a loop);
+#   * a recognisable volume name in its "Enroll key from disk" browser;
+#   * a flag so sb-enroll-notice explains the screen before the reboot.
+# Enrolment itself stays password-less ("Enroll key from disk"): staging it
+# with `mokutil --import` would require a password, which MokManager reads with
+# a US keyboard layout only.
+prepare_first_boot_enrolment() {
+    local espdev="${1:-}" mok=mokutil
+    command -v mokutil >/dev/null 2>&1 || mok=""
+
+    # MokTimeout: -1 = wait for a key. Run on the live host when it has mokutil
+    # (same firmware); otherwise from the target.
+    if [[ -n "${mok}" ]]; then
+        mokutil --timeout -1 >/dev/null 2>&1 \
+            || warn "Secure Boot: could not switch off the MokManager countdown (it keeps its 10 s timeout)"
+    else
+        in_chroot mokutil --timeout -1 >/dev/null 2>&1 \
+            || warn "Secure Boot: could not switch off the MokManager countdown (it keeps its 10 s timeout)"
+    fi
+
+    # FAT volume label, shown in MokManager's file browser. Only on an ESP that
+    # has no label of its own yet (or Calamares' generic one): an ESP shared
+    # with Windows or another system keeps its name.
+    local cur=""
+    if [[ -n "${espdev}" ]] && command -v fatlabel >/dev/null 2>&1; then
+        # MAZE_SYSTEM: never the live medium's name (MAZE_USB), so the two
+        # cannot be mixed up in MokManager's list when the stick is still in.
+        # MAZE_EFI is what installs before 2.3.0-10 used (and the live medium
+        # then too): renamed as well.
+        cur="$(blkid -s LABEL -o value "${espdev}" 2>/dev/null || true)"
+        if [[ -z "${cur}" || "${cur}" == "ESP" || "${cur}" == "EFI" || "${cur}" == "MAZE_EFI" ]]; then
+            sync
+            if fatlabel "${espdev}" MAZE_SYSTEM >/dev/null 2>&1; then
+                sync
+                cur=MAZE_SYSTEM
+                log "Secure Boot: boot partition labelled MAZE_SYSTEM (shown in MokManager)"
+            else
+                warn "Secure Boot: could not label the boot partition (MokManager shows it unnamed)"
+            fi
+        fi
+    fi
+
+    # Language of the installed system, for the notice (Calamares' locale
+    # module has written it by now).
+    # (MAZE_INSTALL_RUNDIR: the tests point it away from the real /run.)
+    local lang="" rundir="${MAZE_INSTALL_RUNDIR:-/run/maze-install}"
+    lang="$(sed -n 's/^LANG=//p' "${TARGET}/etc/locale.conf" 2>/dev/null | head -n 1 | tr -d '"')"
+    if mkdir -p "${rundir}" 2>/dev/null \
+       && printf 'lang=%s\nlabel=%s\n' "${lang}" "${cur}" > "${rundir}/sb-enroll-notice" 2>/dev/null; then
+        log "Secure Boot: the first-boot key screen will be explained before the reboot"
+    fi
 }
 

@@ -112,6 +112,15 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual(facts["esps"], [])
         self.assertEqual(preflight.evaluate(facts, "alongside"), [])
 
+    def test_a_loop_device_esp_is_not_counted(self):
+        # The live ISO's own ESP, seen through a loop device when it booted
+        # from an optical drive (findmnt names /dev/sr0, not the loop device).
+        disks = {"loop1": [part("/dev/loop1p2", ESP, "vfat", 283 * MiB, "loop1", "MAZE_EFI")],
+                 "vda": []}
+        facts = scan(Machine(disks, free={"/dev/loop1p2": 62 * MiB}, live="/dev/sr0"))
+        self.assertEqual(facts["esps"], [])
+        self.assertEqual(preflight.evaluate(facts, "erase"), [])
+
     def test_free_space_unknown_falls_back_to_the_size(self):
         facts = scan(Machine(WINDOWS))          # the ESP could not be mounted
         self.assertEqual(codes(preflight.evaluate(facts, "alongside"), "block"), ["esp-too-small"])

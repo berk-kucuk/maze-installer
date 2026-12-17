@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Maze Linux — tell the user, before the first reboot, what the blue Secure
+# Boot screen will ask of them.
+#
+# The installed system boots through shim with a key made for this computer.
+# On the first boot with Secure Boot on, that key is not trusted yet, so shim
+# shows "Verification failed" and opens MokManager, where the user enrolls
+# MOK.cer from the disk once. Nothing before this explained it: the screen came
+# as a surprise, looked like a crash, and was easy to get wrong.
+#
+# 26-secureboot-function.sh writes the flag below only when this firmware has
+# Secure Boot ON (with it off there is no blue screen). It is shown once:
+#   * by maze-calamares, after Calamares closes ("Done" without restarting);
+#   * by finished.conf's restartNowCommand, before the reboot ("--reboot").
+#
+# Usage: sb-enroll-notice [--reboot]
+set -u
+
+FLAG="${MAZE_INSTALL_RUNDIR:-/run/maze-install}/sb-enroll-notice"
+reboot=0
+[[ "${1:-}" == "--reboot" ]] && reboot=1
+
+show() {
+    [[ -e "${FLAG}" ]] || return 0
+    local lang label
+    lang="$(sed -n 's/^lang=//p' "${FLAG}" 2>/dev/null | head -n 1)"
+    label="$(sed -n 's/^label=//p' "${FLAG}" 2>/dev/null | head -n 1)"
+    rm -f "${FLAG}"
+    [[ -n "${lang}" ]] || lang="${LANG:-}"
+
+    # The step-by-step window that draws each MokManager screen. Falls back to
+    # the text below if it cannot start (no display, no PySide6).
+    # (MAZE_ENROLL_GUIDE: the tests point it away.)
+    local guide="${MAZE_ENROLL_GUIDE:-/usr/share/maze/install/sb-enroll-guide.py}"
+    # The guide opens in English and has its own Turkish switch.
+    local gargs=(--label "${label:-MAZE_SYSTEM}")
+    [[ "${reboot}" -eq 1 ]] && gargs+=(--reboot)
+    if [[ -x "${guide}" && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        "${guide}" "${gargs[@]}" >/dev/null 2>&1 && return 0
+    fi
+
+    local title text
+    case "${lang}" in
+        tr*)
+            title="Secure Boot açık: ilk açılışta yapmanız gereken adım"
+            text="Bu bilgisayarda Secure Boot açık olduğu için ilk açılışta Maze'in anahtarını bir kez kaydetmeniz gerekiyor. Bu adım yapılmazsa Maze açılmaz.
+
+1. Önce USB belleği çıkarın.
+2. Yeniden başlatınca mavi bir ekran gelir. \"Verification failed\" yazıyorsa OK'a basın — bu normaldir, bir hata değildir.
+3. \"Press any key\" yazınca bir tuşa basın.
+4. Ok tuşlarıyla \"Enroll key from disk\" seçip Enter'a basın.
+5. Listeden diskinizin açılış bölümünü (MAZE_SYSTEM; MAZE_USB kurulum belleğidir), ardından MOK.cer dosyasını seçin.
+6. \"Continue\" → \"Yes\" → \"Reboot\".
+
+Ekran siz bir tuşa basana kadar bekler; acele etmeyin. Bu yalnızca bir kez yapılır, sonraki açılışlar normaldir.
+
+Bir şey ters giderse: Maze, Secure Boot kapalıyken her zaman açılır. Adımlar ayrıca /var/lib/maze-secureboot/ENROLLMENT.txt dosyasında."
+            ;;
+        *)
+            title="Secure Boot is on: one step on the first start"
+            text="Because Secure Boot is on in this computer, Maze's key has to be enrolled once, on the first start. Without it, Maze does not start.
+
+1. Remove the USB stick first.
+2. After the restart a blue screen appears. If it says \"Verification failed\", press OK — this is expected, not an error.
+3. When it says \"Press any key\", press a key.
+4. With the arrow keys choose \"Enroll key from disk\" and press Enter.
+5. Pick your disk's boot partition (MAZE_SYSTEM; MAZE_USB is the install stick) from the list, then the file MOK.cer.
+6. \"Continue\" → \"Yes\" → \"Reboot\".
+
+The screen waits until you press a key, so take your time. This is done once; every later start is normal.
+
+If anything goes wrong: Maze always starts with Secure Boot turned off. The steps are also in /var/lib/maze-secureboot/ENROLLMENT.txt."
+            ;;
+    esac
+
+    if command -v kdialog >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        kdialog --title "${title}" --msgbox "${text}" >/dev/null 2>&1 && return 0
+    fi
+    # No dialog possible: at least leave it in the terminal / journal.
+    printf '%s\n\n%s\n' "${title}" "${text}" >&2
+    return 0
+}
+
+show
+if [[ "${reboot}" -eq 1 ]]; then
+    exec systemctl -i reboot
+fi
+exit 0

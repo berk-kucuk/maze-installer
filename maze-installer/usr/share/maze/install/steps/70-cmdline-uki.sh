@@ -19,7 +19,14 @@ log "Adding kernel parameters (${_quiet_params:-verbose boot} bgrt_disable$(sec_
 # The full set of params Maze wants on every boot. NONE of these is root=/
 # rootflags=/rootfstype= — those belong to the installer and must never be
 # duplicated by us.
-EXTRA_PARAMS="${_quiet_params:+${_quiet_params} }bgrt_disable logo.nologo ${_lsm_params}${NVIDIA_PARAMS}${KBD_PARAMS}"
+# console=tty0: systemd-stub (systemd >= 262) adds "console=uart,io,0x3f8
+# console=hvc0 console=tty0" by itself whenever the cmdline has no console= and
+# the machine has a legacy COM port or a VirtIO console (many desktop boards;
+# every VM). Plymouth then sees serial consoles, drops the splash and asks for
+# the LUKS passphrase in plain text. Naming the screen console stops the stub
+# from adding anything. A console= already on the cmdline is kept (the merge
+# below skips a key that is present).
+EXTRA_PARAMS="${_quiet_params:+${_quiet_params} }bgrt_disable logo.nologo console=tty0 ${_lsm_params}${NVIDIA_PARAMS}${KBD_PARAMS}"
 
 # /etc/kernel/cmdline is the authoritative source for UKI builds. Calamares'
 # bootloader module already wrote it with root=, rootflags=, etc. We APPEND
@@ -116,6 +123,25 @@ printf '%s\n' "${_new_cmdline}" > "${TARGET}/etc/kernel/cmdline"
 # Any failure leaves the pins in place: the machine then boots exactly as it
 # did before this existed, with rollback available later via the same tool.
 if [[ "$(findmnt -no FSTYPE "${TARGET}" 2>/dev/null)" == btrfs ]]; then
+    # Safety net. Calamares writes the two pins only when its partition data
+    # says fs == "btrfs"; kpmcore 26.12 started reporting "Btrfs" and both
+    # pins silently vanished, so the machine mounted the top level (id 5) and
+    # stopped at "/sbin/init does not exist". If NOTHING points the boot at
+    # the root subvolume, make the btrfs default do it: that is the state
+    # maze-enable-rollback wants anyway, and it boots either way.
+    _rb_cur="$(findmnt -no OPTIONS "${TARGET}" | tr ',' '\n' | sed -n 's/^subvolid=//p')"
+    _rb_def="$(btrfs subvolume get-default "${TARGET}" 2>/dev/null | awk '{print $2}')"
+    _rb_pin=0
+    grep -qE '(^|[[:space:]])rootflags=([^[:space:]]*,)?subvol(id)?=' <<<"${_new_cmdline}" && _rb_pin=1
+    awk '$1 !~ /^#/ && $2 == "/" && $4 ~ /(^|,)subvol(id)?=/ { f = 1 } END { exit !f }' \
+        "${TARGET}/etc/fstab" 2>/dev/null && _rb_pin=1
+    if [[ "${_rb_pin}" -eq 0 && -n "${_rb_cur}" && "${_rb_def}" != "${_rb_cur}" ]]; then
+        if btrfs subvolume set-default "${_rb_cur}" "${TARGET}" >/dev/null 2>&1; then
+            warn "btrfs: neither the cmdline nor fstab named the root subvolume (Calamares/kpmcore); set it as the btrfs default (id ${_rb_cur}) so the system boots"
+        else
+            critical "btrfs: nothing points the boot at the root subvolume (id ${_rb_cur}) and set-default failed — this install would not boot"
+        fi
+    fi
     if ! in_chroot sh -c 'command -v maze-enable-rollback' >/dev/null 2>&1; then
         warn "Rollback: maze-enable-rollback is not on the target (maze-snapshots too old) — root stays pinned to @"
     elif _rb_out="$(in_chroot maze-enable-rollback --apply --no-rebuild 2>&1)"; then

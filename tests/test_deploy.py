@@ -112,9 +112,19 @@ import json, os, sys
 cfg = json.loads(os.environ.get("STUB_CFG", "{}"))
 a = sys.argv[1:]
 if "FSTYPE" in a:   print(cfg.get("fstype", "btrfs"))
+elif "OPTIONS" in a: print(cfg.get("root_opts", ""))
 elif "SOURCE" in a:
     tgt = a[-1]
     print(cfg.get("esp_src", "/dev/nvme0n1p1") if tgt.endswith(("/boot", "/efi")) else cfg.get("root_src", "/dev/mapper/luks-x[/@]"))
+''',
+    "btrfs": r'''#!/usr/bin/env python3
+import json, os, sys
+cfg = json.loads(os.environ.get("STUB_CFG", "{}"))
+a = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write("HOST btrfs " + " ".join(a) + "\n")
+if a[:2] == ["subvolume", "get-default"]:
+    print(f"ID {cfg.get('btrfs_default', 5)} gen 9 top level 0 path <FS_TREE>")
 ''',
     "cryptsetup": r'''#!/usr/bin/env python3
 import json, os, sys
@@ -193,7 +203,10 @@ class DeployHarness(unittest.TestCase):
                  PATH=f"{self.bin}:{os.environ['PATH']}",
                  STUB_LOG=str(self.log),
                  STUB_CFG=json.dumps(self.cfg),
-                 MAZE_STEP_DIR=str(stepdir))
+                 MAZE_STEP_DIR=str(stepdir),
+                 # The fake boot images are not really signed: keep the strict
+                 # signature check of the build machine out of these tests.
+                 MAZE_SBCHECK_LIB="/nonexistent/sbcheck.sh")
         e.update(env or {})
         r = subprocess.run(["bash", str(DRIVER), str(self.target), security, ""],
                            env=e, capture_output=True, text=True, timeout=120)
@@ -536,6 +549,39 @@ class TestCmdlineAndInitramfs(DeployHarness):
         self.run_steps("60-gpu-keyboard", "65-initramfs", "70-cmdline-uki", env={"MAZE_BOOT_GPU_DRV": "i915"})
         self.assertIn("maze-enable-rollback --apply --no-rebuild", self.chroot_calls())
 
+    def test_screen_console_is_named_so_the_stub_adds_no_serial_console(self):
+        self.prepare()
+        self.run_steps("60-gpu-keyboard", "65-initramfs", "70-cmdline-uki", env={"MAZE_BOOT_GPU_DRV": "i915"})
+        toks = self.read("etc/kernel/cmdline").split()
+        self.assertEqual([t for t in toks if t.startswith("console=")], ["console=tty0"])
+
+    def test_an_existing_console_is_kept(self):
+        self.prepare()
+        self.write("etc/kernel/cmdline", self.CALAMARES_CMDLINE.strip() + " console=ttyS0,115200\n")
+        self.run_steps("60-gpu-keyboard", "65-initramfs", "70-cmdline-uki", env={"MAZE_BOOT_GPU_DRV": "i915"})
+        toks = self.read("etc/kernel/cmdline").split()
+        self.assertEqual([t for t in toks if t.startswith("console=")], ["console=ttyS0,115200"])
+
+    def test_missing_subvol_pins_make_the_root_the_btrfs_default(self):
+        # kpmcore 26.12: Calamares wrote neither rootflags=subvol= nor an fstab
+        # subvol= and the installed system stopped at "/sbin/init does not exist".
+        self.prepare()
+        self.write("etc/kernel/cmdline", "quiet rw cryptdevice=UUID=abc:luks-abc root=/dev/mapper/luks-abc\n")
+        self.write("etc/fstab", "UUID=x / btrfs defaults,noatime 0 0\n")
+        self.cfg["root_opts"] = "rw,noatime,compress=zstd:1,subvolid=256,subvol=/@"
+        r = self.run_steps("60-gpu-keyboard", "65-initramfs", "70-cmdline-uki", env={"MAZE_BOOT_GPU_DRV": "i915"})
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertTrue(any(c.startswith("HOST btrfs subvolume set-default 256 ") for c in self.chroot_calls()),
+                        self.chroot_calls())
+        self.assertIn("set it as the btrfs default (id 256)", self.out)
+
+    def test_pinned_root_leaves_the_btrfs_default_alone(self):
+        self.prepare()
+        self.write("etc/fstab", "UUID=x / btrfs subvol=/@,defaults 0 0\n")
+        self.cfg["root_opts"] = "rw,subvolid=256,subvol=/@"
+        self.run_steps("60-gpu-keyboard", "65-initramfs", "70-cmdline-uki", env={"MAZE_BOOT_GPU_DRV": "i915"})
+        self.assertFalse(any("subvolume set-default" in c for c in self.chroot_calls()), self.chroot_calls())
+
     def test_rollback_is_not_requested_off_btrfs(self):
         self.prepare()
         self.cfg["fstype"] = "ext4"
@@ -778,6 +824,157 @@ class TestBootVerification(DeployHarness):
         self.assertTrue((self.target / "var/lib/maze-secureboot/BOOT-STATUS.txt").exists())
         self.assertTrue(grub.exists())
 
+    def test_boot_menu_layout_checks_the_menu_and_the_default_kernel(self):
+        # maze-secureboot >= 3.0: shim + signed systemd-boot in EFI/maze, the
+        # default kernel's UKI carries a boot-counting suffix.
+        self.esp_image("boot/EFI/maze/grubx64.efi")
+        self.esp_image("boot/EFI/Linux/abc-7.3.6-arch1-1+3.efi")
+        self.write("boot/EFI/maze/shimx64.efi", "shim\n")
+        self.write("boot/EFI/maze/default-kernel", "7.3.6-arch1-1\n")
+        self.write("var/lib/maze-secureboot/layout", "maze\n")
+        self.write("var/lib/maze-secureboot/MOK.crt", "crt\n")
+        self.write("usr/lib/modules/7.3.6-arch1-1/pkgbase", "linux\n")
+        self.write("usr/lib/modules/7.3.6-arch1-1/vmlinuz", "k\n")
+        self.cfg["uname"] = "7.3.6-arch1-1"
+        r = self.run_steps("26-secureboot-function", "96-verify-boot",
+                           extra_steps={"61-sb": '# @exports MAZE_SB_ESP ROOT_IS_LUKS\nMAZE_SB_ESP="/boot"\nROOT_IS_LUKS=0\n'})
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertIn("abc-7.3.6-arch1-1+3.efi boots 7.3.6-arch1-1 — matches", self.out)
+        self.assertIn("VERIFIED — the boot menu and abc-7.3.6-arch1-1+3.efi validly signed", self.out)
+
+    def test_boot_menu_layout_without_the_menu_is_reported(self):
+        self.esp_image("boot/EFI/Linux/abc-7.3.6-arch1-1.efi")
+        self.write("boot/EFI/maze/shimx64.efi", "shim\n")
+        self.write("boot/EFI/maze/default-kernel", "7.3.6-arch1-1\n")
+        self.write("var/lib/maze-secureboot/layout", "maze\n")
+        self.write("var/lib/maze-secureboot/MOK.crt", "crt\n")
+        self.write("usr/lib/modules/7.3.6-arch1-1/vmlinuz", "k\n")
+        self.cfg["uname"] = "7.3.6-arch1-1"
+        self.run_steps("26-secureboot-function", "96-verify-boot",
+                       extra_steps={"61-sb": '# @exports MAZE_SB_ESP ROOT_IS_LUKS\nMAZE_SB_ESP="/boot"\nROOT_IS_LUKS=0\n'})
+        self.assertIn("the boot menu (EFI/maze/grubx64.efi) was never produced", self.out)
+
+class TestFirstBootEnrolment(DeployHarness):
+    """prepare_first_boot_enrolment / sb_enabled_live (26-secureboot-function)."""
+
+    def stub(self, name, body):
+        p = self.bin / name
+        p.write_text("#!/bin/sh\n" + body)
+        p.chmod(0o755)
+
+    def run_prepare(self, sb_on, label=""):
+        efivars = self.tmp / "efivars"
+        efivars.mkdir(exist_ok=True)
+        (efivars / "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c").write_bytes(
+            b"\x06\x00\x00\x00" + (b"\x01" if sb_on else b"\x00"))
+        calls = self.tmp / "calls"
+        self.stub("mokutil", f'echo "mokutil $*" >> "{calls}"\n')
+        self.stub("fatlabel", f'echo "fatlabel $*" >> "{calls}"\n')
+        self.stub("blkid", f'echo "{label}"\n')
+        self.stub("sync", "exit 0\n")
+        self.write("etc/locale.conf", 'LANG="tr_TR.UTF-8"\n')
+        rundir = self.tmp / "run"
+        probe = ('if sb_enabled_live; then prepare_first_boot_enrolment /dev/fake1; '
+                 'else log "probe: secure boot off"; fi\n')
+        r = self.run_steps("26-secureboot-function", extra_steps={"80-probe": probe},
+                           env={"MAZE_EFIVARS_DIR": str(efivars),
+                                "MAZE_INSTALL_RUNDIR": str(rundir)})
+        self.assertEqual(r.returncode, 0, self.out)
+        text = calls.read_text() if calls.exists() else ""
+        return text, rundir / "sb-enroll-notice"
+
+    def test_secure_boot_on_removes_countdown_labels_esp_and_flags_notice(self):
+        calls, flag = self.run_prepare(sb_on=True, label="")
+        self.assertIn("mokutil --timeout -1", calls)
+        self.assertIn("fatlabel /dev/fake1 MAZE_SYSTEM", calls)
+        self.assertEqual(flag.read_text(), "lang=tr_TR.UTF-8\nlabel=MAZE_SYSTEM\n")
+
+    def test_secure_boot_off_touches_nothing(self):
+        calls, flag = self.run_prepare(sb_on=False)
+        self.assertEqual(calls, "")
+        self.assertFalse(flag.exists())
+        self.assertIn("probe: secure boot off", self.out)
+
+    def test_a_shared_esp_keeps_its_own_label(self):
+        calls, _ = self.run_prepare(sb_on=True, label="SYSTEM")
+        self.assertIn("mokutil --timeout -1", calls)
+        self.assertNotIn("fatlabel", calls)
+
+
+class TestEnrolNotice(unittest.TestCase):
+    """usr/share/maze/install/sb-enroll-notice."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.calls = self.tmp / "calls"
+        for name in ("kdialog", "systemctl"):
+            p = self.bin / name
+            p.write_text(f'#!/bin/sh\necho "{name} $*" >> "{self.calls}"\n')
+            p.chmod(0o755)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_notice(self, *args, guide=None):
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
+                   MAZE_INSTALL_RUNDIR=str(self.tmp), DISPLAY=":0",
+                   MAZE_ENROLL_GUIDE=str(guide or self.tmp / "no-guide"))
+        return subprocess.run(["bash", str(INSTALL / "sb-enroll-notice"), *args],
+                              env=env, capture_output=True, text=True, timeout=30)
+
+    def test_shown_once_in_the_install_language(self):
+        (self.tmp / "sb-enroll-notice").write_text("lang=tr_TR.UTF-8\n")
+        self.assertEqual(self.run_notice().returncode, 0)
+        self.assertEqual(self.run_notice().returncode, 0)
+        calls = self.calls.read_text()
+        self.assertEqual(calls.count("kdialog"), 1)
+        self.assertIn("Enroll key from disk", calls)
+        self.assertIn("USB belleği çıkarın", calls)
+
+    def guide_stub(self, rc):
+        g = self.tmp / "guide"
+        g.write_text(f'#!/bin/sh\necho "guide $*" >> "{self.calls}"\nexit {rc}\n')
+        g.chmod(0o755)
+        return g
+
+    def test_guide_gets_label_and_reboot(self):
+        (self.tmp / "sb-enroll-notice").write_text("lang=tr_TR.UTF-8\nlabel=MAZE_SYSTEM\n")
+        r = self.run_notice("--reboot", guide=self.guide_stub(0))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls.read_text()
+        self.assertIn("guide --label MAZE_SYSTEM --reboot", calls)
+        self.assertNotIn("kdialog", calls)
+        self.assertIn("systemctl -i reboot", calls)
+
+    def test_guide_failing_falls_back_to_the_text_dialog(self):
+        (self.tmp / "sb-enroll-notice").write_text("lang=en_US.UTF-8\nlabel=SYSTEM\n")
+        r = self.run_notice(guide=self.guide_stub(1))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls.read_text()
+        self.assertIn("--label SYSTEM", calls)
+        self.assertIn("kdialog", calls)
+
+    @unittest.skipUnless(shutil.which("python3") and subprocess.run(
+        ["python3", "-c", "import PySide6"], capture_output=True).returncode == 0, "no PySide6")
+    def test_guide_renders_every_page(self):
+        out = self.tmp / "render"
+        r = subprocess.run(["python3", str(INSTALL / "sb-enroll-guide.py"), "--lang", "tr_TR.UTF-8",
+                            "--render", str(out)],
+                           env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(list(out.glob("page-*.png"))), 9)
+
+    def test_no_flag_no_dialog_but_still_reboots(self):
+        r = self.run_notice("--reboot")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls.read_text()
+        self.assertNotIn("kdialog", calls)
+        self.assertIn("systemctl -i reboot", calls)
+
+
 class TestInstallReport(DeployHarness):
     """The first-login notification about the installation summary."""
 
@@ -846,9 +1043,14 @@ class TestOptionsPage(DeployHarness):
     def test_app_choice_reaches_the_aur_step(self):
         probe = 'log "AUR=${CURATED_AUR[*]} REMOVE=${MAZE_AUR_REMOVE[*]}"\n'
         self.run_steps(extra_steps={"50-probe": probe},
-                       env={"MAZE_OPTIONS": "opt-app-joplin-bin"})
-        self.assertIn("AUR=paru joplin-bin REMOVE=onlyoffice-bin",
-                      self.out)
+                       env={"MAZE_OPTIONS": "opt-app-onlyoffice-bin"})
+        self.assertIn("AUR=paru onlyoffice-bin REMOVE=", self.out)
+        self.assertNotIn("joplin", self.out)
+
+    def test_onlyoffice_unticked_is_removed(self):
+        probe = 'log "AUR=${CURATED_AUR[*]} REMOVE=${MAZE_AUR_REMOVE[*]}"\n'
+        self.run_steps(extra_steps={"50-probe": probe}, env={"MAZE_OPTIONS": "opt-sshd"})
+        self.assertIn("AUR=paru REMOVE=onlyoffice-bin", self.out)
 
     # --- NVIDIA proprietary driver (58-nvidia-driver) -----------------------
 
