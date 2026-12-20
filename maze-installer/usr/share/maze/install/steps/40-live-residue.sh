@@ -155,9 +155,9 @@ rm -f "${TARGET}/etc/systemd/resolved.conf.d/maze-dns.conf" 2>/dev/null || true
 #     firmware-cache sharing daemon) socket-activates avahi-daemon, and the two
 #     together advertise the machine over mDNS. Mask both on the target.
 in_chroot systemctl mask passim.service avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
-# NOTE: the live /home/maze leftover is purged EARLY by calamares-mount-api.sh
-# (before the Calamares `users` module runs), NOT here — deleting it at this
-# point would wipe the home of a real user who named THEIR OWN account 'maze'.
+# NOTE: the live /home/maze is never copied (unpackfs.conf excludes it), and
+# nothing here or anywhere in the install deletes a /home/maze: on a kept /home
+# partition it is a real user's home.
 
 # Guarantee a password-REQUIRED sudoers rule for wheel on the target, regardless
 # of whether Calamares' users module wrote its own (file name varies by version).

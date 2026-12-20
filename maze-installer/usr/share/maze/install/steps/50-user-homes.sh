@@ -53,6 +53,8 @@ for home in "${TARGET}"/home/*; do
         in_chroot getent group "${_og}" >/dev/null 2>&1 \
             && in_chroot gpasswd -a "${user}" "${_og}" >/dev/null 2>&1 || true
     done
+    # cp -a never writes through a symlink already in the home (it refuses a
+    # linked directory and a dangling link, and -n skips any other).
     cp -an "${TARGET}/etc/skel/." "${home}/" 2>/dev/null || warn "skel copy to ${home} failed"
     # FORCE the Maze .zshrc over whatever the home already has. grml-zsh-config
     # ships its OWN /etc/skel/.zshrc, so Calamares seeds the home with grml's
@@ -66,11 +68,22 @@ for home in "${TARGET}"/home/*; do
         cp -f "${TARGET}/etc/skel/.zshrc" "${home}/.zshrc" 2>/dev/null || true
     fi
     [[ -d "${TARGET}/etc/skel/.oh-my-zsh" ]] && cp -an "${TARGET}/etc/skel/.oh-my-zsh" "${home}/" 2>/dev/null || true
+    # The edits below write into ~/.config and ~/.local as root. If anything
+    # they touch is a symlink (a kept home's dotfiles, or a planted link), skip
+    # them for this user rather than write through it; the account works, it
+    # only keeps its own display, panel and browser settings.
+    _links=""
+    for _p in .config .local .local/share .local/share/kscreen \
+              .config/kwinoutputconfig.json .config/kwinrc .config/kwinrc.maze.tmp \
+              .config/plasma-org.kde.plasma.desktop-appletsrc \
+              .config/mimeapps.list .config/kdeglobals; do
+        [[ -L "${home}/${_p}" ]] && _links+=" ~/${_p}"
+    done
     # Scrub display/output state from THIS user's home. useradd already seeded the
     # home from skel with cp -an (no-clobber) at account-creation time, so the
     # stale config can survive the skel copy above — strip it directly so the
     # primary monitor is auto-detected for this machine, not inherited.
-    strip_display_state "${home}"
+    [[ -z "${_links}" ]] && strip_display_state "${home}"
     # Default avatar: register the Maze avatar logo with AccountsService so the
     # SDDM login screen and System Settings > Users show it as the account
     # picture (~/.face.icon, copied from skel above, is the fallback).
@@ -88,18 +101,22 @@ EOF
     # The live panel config hard-codes the live user's home (/home/maze) for the
     # video wallpaper; repoint it at this user's home so the wallpaper resolves.
     user_appletsrc="${home}/.config/plasma-org.kde.plasma.desktop-appletsrc"
-    if [[ -f "${user_appletsrc}" && "${user}" != "maze" ]]; then
+    if [[ -z "${_links}" && -f "${user_appletsrc}" && "${user}" != "maze" ]]; then
         sed -i "s#/home/maze/#/home/${user}/#g" "${user_appletsrc}" 2>/dev/null || true
     fi
     # Drop the installer (maze-install / maze-calamares) launcher from THIS user's
     # dock too. useradd seeded the home from skel BEFORE skel was stripped, and the
     # cp -an above is no-clobber, so the installer pin survives here and must be
     # removed explicitly — otherwise the installed system keeps an installer icon.
-    strip_installer_launcher "${user_appletsrc}"
-    # Make sure this user's default browser is Firefox (the home was seeded from
-    # skel before skel was patched, and the cp -an above is no-clobber).
-    set_default_browser "${home}/.config/mimeapps.list"
-    set_kde_browser     "${home}/.config/kdeglobals"
+    if [[ -z "${_links}" ]]; then
+        strip_installer_launcher "${user_appletsrc}"
+        # Make sure this user's default browser is Firefox (the home was seeded
+        # from skel before skel was patched, and the cp -an above is no-clobber).
+        set_default_browser "${home}/.config/mimeapps.list"
+        set_kde_browser     "${home}/.config/kdeglobals"
+    else
+        warn "${user}: left display, panel and browser settings as they are (symlinks:${_links})"
+    fi
     # -h: change symlinks themselves, never what they point at (chown -R
     # otherwise dereferences links it meets, e.g. one aimed at ../../etc/shadow).
     chown -R -h "${owner_uid}:${owner_gid}" "${home}" 2>/dev/null || true

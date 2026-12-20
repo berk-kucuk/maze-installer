@@ -56,7 +56,11 @@ log "Maze app groups: $(echo ${_maze_groups} | tr '\n' ' ')"
 for _h in "${TARGET}"/home/*; do
     [[ -d "${_h}" ]] || continue
     _u="$(basename "${_h}")"
-    in_chroot id "${_u}" >/dev/null 2>&1 || continue
+    # Same rule as 50-user-homes: the Maze Ghost account is not a desktop user
+    # and must not join `maze` (Maze Guard's firewall without root), nor any
+    # other Maze app group; and only a directory an account really owns.
+    [[ "${_u}" == "ghost" || -L "${_h}" ]] && continue
+    [[ "$(in_chroot getent passwd "${_u}" 2>/dev/null | cut -d: -f6)" == "/home/${_u}" ]] || continue
     for _g in ${_maze_groups}; do
         in_chroot getent group "${_g}" >/dev/null 2>&1 \
             && in_chroot usermod -aG "${_g}" "${_u}" >/dev/null 2>&1 || true

@@ -163,6 +163,15 @@ install_aur_packages() {
     # today" into "the commit someone reviewed".
     local helper="${TARGET}${build_home}/.maze-aur-build.sh"
     local helper_in_chroot="${build_home}/.maze-aur-build.sh"
+    # This runs as root on the LIVE system, and with manual partitioning the
+    # home can come from a kept /home partition: a planted symlink at either
+    # path would have had `cat >` overwrite whatever it points at (an absolute
+    # link resolves on the live host, outside the target).
+    if [[ -L "${TARGET}${build_home}" || ! -d "${TARGET}${build_home}" ]]; then
+        warn "skipping the AUR builds: ${build_home} is not a plain directory (run 'maze-aur-setup' after first boot)"
+        return 0
+    fi
+    rm -f "${helper}" 2>/dev/null || true
     cat > "${helper}" <<'MAKEPKG'
 #!/usr/bin/env bash
 # Unprivileged half of the AUR install. Called by the installer (root) as the
@@ -321,7 +330,7 @@ MAKEPKG
     fi
 
     local _vlog="${TARGET}${build_home}/.maze-aur-verbose.log"
-    if [[ -f "${_vlog}" ]]; then
+    if [[ -f "${_vlog}" && ! -L "${_vlog}" ]]; then
         { echo ""; echo "===== detailed build log ====="; cat "${_vlog}"; } >> "${aur_log}" 2>/dev/null || true
         rm -f "${_vlog}"
     fi

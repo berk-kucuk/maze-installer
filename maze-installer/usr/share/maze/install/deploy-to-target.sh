@@ -62,7 +62,9 @@ export MAZE_STEP_DIR="${MAZE_STEP_DIR:-$(dirname "${SELF}")/steps}"
 _meta() {
     sed -n -E "1,15{s/^# @${2//./\\.}[[:space:]]+//p}" "$1" 2>/dev/null | head -n1
 }
-_is_library() { head -n 15 "$1" 2>/dev/null | grep -q '^# @library'; }
+# Not `head | grep -q`: grep -q quits at the first match, head can then die of
+# SIGPIPE, and under pipefail the library would be taken for a step.
+_is_library() { grep -q '^# @library' < <(head -n 15 "$1" 2>/dev/null); }
 
 _library_files() {
     local f

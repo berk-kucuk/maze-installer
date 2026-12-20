@@ -79,6 +79,32 @@ in_chroot() { arch-chroot "${TARGET}" env SNAP_PAC_SKIP=y "$@" </dev/null; }
 # skip their network installs instead of doing them on a half-synced system.
 MAZE_TARGET_SYNCED=0
 
+# Is the target root on LUKS? 65-initramfs decides the `encrypt` hook with it,
+# 70 the cmdline and 96 the keyfile check.
+detect_root_is_luks() {
+    local src
+    src="$(findmnt -no SOURCE "${TARGET}" 2>/dev/null | sed 's/\[.*\]//')"
+    if [[ "${src}" == /dev/mapper/* ]] && command -v cryptsetup >/dev/null 2>&1 \
+       && cryptsetup status "${src##*/}" >/dev/null 2>&1; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+
+# Defaults for the values the steps hand on through state.sh (# @exports).
+# state.sh is sourced after the libraries, so whatever a step that ran exported
+# wins; these only matter when that step failed or timed out and exported
+# nothing. Without them the steps that read the value stopped at its first use
+# (set -u: "unbound variable") — a hung driver removal in 60 then also cost the
+# cmdline and UKI rebuild in 70 and the boot check in 96.
+mkconf="${TARGET}/etc/mkinitcpio.conf"
+ROOT_IS_LUKS="$(detect_root_is_luks)"
+NVIDIA_PARAMS=""
+KBD_PARAMS=""
+MAZE_LUKS_DISCARD_CMDLINE=0
+MAZE_AVATAR_SRC="/usr/share/pixmaps/maze-user-avatar.png"
+
 # "Fastest mirrors" (Options page): rank the mirrors before the big update. The
 # ISO's mirrorlist is whatever it was at build time — often slow or stale from
 # where the user is. reflector runs inside the target, keeps only HTTPS mirrors

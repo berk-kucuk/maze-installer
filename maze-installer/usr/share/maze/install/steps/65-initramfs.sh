@@ -12,11 +12,7 @@ mkconf="${TARGET}/etc/mkinitcpio.conf"
 # `encrypt` hook — the hook that actually stops boot and prompts (via Plymouth)
 # to unlock root. Reused below to both guarantee the hook is in HOOKS and to
 # verify it landed in the rebuilt image.
-_root_src_dev="$(findmnt -no SOURCE "${TARGET}" 2>/dev/null | sed 's/\[.*\]//')"
-ROOT_IS_LUKS=0
-if [[ "${_root_src_dev}" == /dev/mapper/* ]] && cryptsetup status "${_root_src_dev##*/}" >/dev/null 2>&1; then
-    ROOT_IS_LUKS=1
-fi
+ROOT_IS_LUKS="$(detect_root_is_luks)"
 
 if [[ -f "${mkconf}" ]]; then
     # EARLY KMS. `kms` loads the DRM driver for the GPU `autodetect` actually found,

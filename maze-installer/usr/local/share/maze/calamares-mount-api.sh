@@ -27,9 +27,9 @@ set -e
 
 R="$1"
 [ -n "$R" ] || { echo "calamares-prepare-target: no target root given" >&2; exit 1; }
-# This script mounts pseudo-filesystems under $R and deletes $R/home/maze. With
-# R="/" that becomes the LIVE system: its /home/maze (the running live user's
-# home) would be erased and the pseudo-mounts stacked onto the host. The check
+# This script mounts pseudo-filesystems under $R and edits $R/etc/passwd. With
+# R="/" that becomes the LIVE system: its own account database would be changed
+# and the pseudo-mounts stacked onto the host. The check
 # above only rejects an empty argument, so bar "/" too — stripping the trailing
 # slash first collapses a bare "/" (and "//") to "", which the test then catches.
 R="${R%/}"
@@ -140,13 +140,21 @@ done
 # nothing refreshes — so after the first kernel upgrade it would sit there
 # stale, and maze-sb-sign would keep signing a kernel that is no longer current.
 
-# --- 4) Purge the live 'maze' user's leftover home ------------------------
-# unpackfs copied the live user 'maze' and its /home/maze. The `removeuser`
-# module (later in the sequence) drops the ACCOUNT, but we must remove the home
-# HERE — BEFORE the `users` module creates the real account — so that even if the
-# installer's new user is ALSO named 'maze' it gets a FRESH skel home instead of
-# inheriting the live session's config (and so deploy-to-target never has to, and
-# must never, delete a real user's home).
-rm -rf "$R/home/maze"
+# --- 4) Keep the live 'maze' user's home out of the install ---------------
+# unpackfs no longer copies /home/maze (unpackfs.conf excludes it), so a new
+# user who is ALSO named 'maze' gets a fresh skel home instead of the live
+# session's config. This used to `rm -rf "$R/home/maze"` here instead — but with
+# manual partitioning /home can be a kept, unformatted partition, and then
+# that directory is a real user's home from the earlier install: deleted.
+#
+# The `removeuser` module (later in the sequence) runs `userdel -f -r maze`,
+# and -r deletes the home the account names, /home/maze — the same loss by
+# another route. Point the live account's home at a path that does not exist
+# first: userdel then removes the account and leaves /home alone (it only
+# warns that the home was not found, and removeuser ignores userdel's code).
+if [ -f "$R/etc/passwd" ] && grep -q '^maze:' "$R/etc/passwd"; then
+    sed -i -E 's#^(maze:[^:]*:[^:]*:[^:]*:[^:]*:)/home/maze(:)#\1/nonexistent/maze-live\2#' "$R/etc/passwd"
+    echo "calamares-prepare-target: live 'maze' account no longer names /home/maze (userdel -r leaves /home alone)"
+fi
 
 echo "calamares-prepare-target: target prepared under $R"

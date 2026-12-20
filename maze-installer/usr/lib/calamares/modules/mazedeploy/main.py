@@ -124,6 +124,27 @@ def _options(source):
     return names
 
 
+def _kill_session(sid):
+    """SIGKILL every process of the step's session. start_new_session makes the
+    driver a session leader, but timeout(1) moves itself and the step into a
+    process group of its own, so killpg(driver) alone left the hung step (and
+    the pacman or makepkg under it) running while the next step started."""
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/{}/stat".format(entry)) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        # After "pid (comm)": state ppid pgrp session ...
+        if len(fields) > 3 and fields[3] == str(sid):
+            try:
+                os.kill(int(entry), signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def _reader(stream, q):
     for line in stream:
         q.put(line.rstrip("\n"))
@@ -156,10 +177,7 @@ def _run_step(script, step, root, security, label, base, span, env=None):
             line = ""
             if time.monotonic() > deadline:
                 libcalamares.utils.warning("mazedeploy: {} outlived its timeout; killing it".format(name))
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                _kill_session(proc.pid)
                 result = "timeout"
                 break
         if line is None:
@@ -196,10 +214,7 @@ def _run_step(script, step, root, security, label, base, span, env=None):
     try:
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        _kill_session(proc.pid)
     if result is None:
         result = "failed"
     return result, seconds, warnings

@@ -22,11 +22,14 @@ cat > "${TARGET}/usr/local/lib/maze/install-report" <<'REPORT'
 summary=${MAZE_INSTALL_SUMMARY:-/var/log/maze-install-summary.txt}
 marker="${XDG_CONFIG_HOME:-$HOME/.config}/maze/install-report-shown"
 [ -e "$marker" ] && exit 0
-mkdir -p "${marker%/*}" && : > "$marker"
-[ -r "$summary" ] || exit 0
+# The marker is written once the user has been told (or there is nothing to
+# tell): a notification that never showed (logged out within the delay, no
+# notification service yet) is tried again at the next login.
+done_() { mkdir -p "${marker%/*}" && : > "$marker"; exit 0; }
+[ -r "$summary" ] || done_
 warnings=$(sed -n 's/^Warnings (\([0-9][0-9]*\)):$/\1/p' "$summary")
 critical=$(grep -c '^CRITICAL' "$summary")
-[ -n "$warnings" ] || [ "$critical" -gt 0 ] || exit 0
+[ -n "$warnings" ] || [ "$critical" -gt 0 ] || done_
 case "${LANG:-}" in
     tr*) show="Göster"
          if [ "$critical" -gt 0 ]; then title="Kurulum sorunlarla tamamlandı"
@@ -42,7 +45,8 @@ icon=dialog-information
 # Let the desktop finish starting, so the notification is not lost.
 sleep "${MAZE_REPORT_DELAY:-20}"
 action=$(notify-send --app-name="Maze Linux" --icon="$icon" --action=show="$show" \
-             "$title" "$body" 2>/dev/null)
+             "$title" "$body" 2>/dev/null) || exit 0
+mkdir -p "${marker%/*}" && : > "$marker"
 [ "$action" = show ] && exec xdg-open "$summary"
 exit 0
 REPORT

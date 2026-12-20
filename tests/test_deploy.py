@@ -286,6 +286,16 @@ class TestDriver(DeployHarness):
         self.assertIn("kept=yes dropped=", self.out)
         self.assertNotIn("dropped=yes", self.out)
 
+    def test_a_failed_exporting_step_does_not_crash_its_readers(self):
+        # 60 and 65 export what 70 and 96 read; when one of them dies, its
+        # readers must still run on the defaults, not stop at set -u.
+        r = self.run_steps(extra_steps={
+            "60-dies": "# @exports NVIDIA_PARAMS ROOT_IS_LUKS mkconf\nfalse_on_purpose_unset=$NOPE\n",
+            "70-reads": 'log "luks=${ROOT_IS_LUKS} params=[${NVIDIA_PARAMS}${KBD_PARAMS}] mk=${mkconf##*/}"\n'})
+        self.assertEqual(r.returncode, 1)
+        # The harness stubs a LUKS root: the default is detected, not guessed.
+        self.assertIn("luks=1 params=[] mk=mkinitcpio.conf", self.out)
+
     def test_a_repair_run_keeps_what_earlier_steps_handed_on(self):
         steps = {"50-set": "# @exports KEPT\nKEPT=yes\n",
                  "60-get": 'log "kept=${KEPT:-}"\n'}
@@ -488,6 +498,26 @@ class TestUserHomes(DeployHarness):
         self.assertFalse((self.target / "home/ghost/.zshrc").exists())
         self.assertTrue((self.target / "home/vm/.zshrc").exists())
         self.assertFalse(any("ghost" in c for c in self.chroot_calls() if "gpasswd" in c))
+
+
+    def test_edits_never_go_through_a_symlink_in_a_kept_home(self):
+        self.write("etc/passwd", self.PASSWD)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.target / "home/vm").mkdir()
+        os.symlink(outside, self.target / "home/vm/.config")
+        r = self.run_steps("45-first-login", "50-user-homes")
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertEqual(list(outside.iterdir()), [], "root wrote through ~/.config")
+        self.assertIn("symlinks: ~/.config", self.out)
+
+    def test_ghost_is_kept_out_of_the_maze_app_groups(self):
+        self.write("etc/passwd", self.PASSWD)
+        (self.target / "home/vm").mkdir()
+        (self.target / "home/ghost").mkdir()
+        self.run_steps("92-maze-apps")
+        calls = [c for c in self.chroot_calls() if "usermod -aG" in c]
+        self.assertFalse(any(c.rstrip().endswith(" ghost") for c in calls), calls)
 
 
 class TestRootLock(DeployHarness):
