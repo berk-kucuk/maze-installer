@@ -107,10 +107,21 @@ MAZE_AVATAR_SRC="/usr/share/pixmaps/maze-user-avatar.png"
 
 # "Fastest mirrors" (Options page): rank the mirrors before the big update. The
 # ISO's mirrorlist is whatever it was at build time — often slow or stale from
-# where the user is. reflector runs inside the target, keeps only HTTPS mirrors
-# synced in the last 6 hours and picks the 10 fastest of the 20 freshest. The
-# new list replaces the old one only if it really lists servers; on any failure
+# where the user is. reflector (inside the target) lists the 60 freshest HTTPS
+# mirrors synced in the last 6 hours; rank_mirrors times a small file from each
+# and keeps the 10 quickest. Not reflector's own rating: that downloads the 8 MB
+# extra.db with a 5 s limit, so on a slow line every mirror scores 0 and the
+# order is arbitrary. The new list replaces the old one only if it really lists servers; on any failure
 # (offline, a timeout, reflector missing) the existing list stays as it was.
+rank_mirrors() {   # <candidate mirrorlist>: prints the 10 quickest Server lines
+    { sed -n 's/^[[:space:]]*Server[[:space:]]*=[[:space:]]*//p' "$1" \
+        | sed 's#\$repo/os/\$arch$#core/os/x86_64/core.db#' \
+        | timeout 90 xargs -r -P 10 -I{} curl -fsL --connect-timeout 3 --max-time 8 \
+            -o /dev/null -w '%{http_code} %{time_total} %{url}\n' {} 2>/dev/null || true; } \
+        | awk '$1 == 200 { print $2, $3 }' | LC_ALL=C sort -n | head -n 10 \
+        | sed -E 's#^[^ ]+ (.*)core/os/x86_64/core\.db$#Server = \1$repo/os/$arch#'
+}
+
 pick_fastest_mirrors() {
     maze_option reflector off || return 0
     local _ml="${TARGET}/etc/pacman.d/mirrorlist"
@@ -119,14 +130,15 @@ pick_fastest_mirrors() {
         return 0
     fi
     log "Picking the fastest up-to-date mirrors (reflector)"
-    if timeout 240 arch-chroot "${TARGET}" reflector --protocol https --age 6 --latest 20 \
-            --fastest 10 --sort rate --save /etc/pacman.d/mirrorlist.maze-new </dev/null >/dev/null 2>&1 \
-       && grep -q '^[[:space:]]*Server[[:space:]]*=' "${_ml}.maze-new" 2>/dev/null; then
+    if timeout 60 arch-chroot "${TARGET}" reflector --protocol https --age 6 --latest 60 \
+            --save /etc/pacman.d/mirrorlist.maze-all </dev/null >/dev/null 2>&1 \
+       && rank_mirrors "${_ml}.maze-all" > "${_ml}.maze-new" \
+       && [[ "$(grep -c '^Server = https://' "${_ml}.maze-new")" -ge 3 ]]; then
         mv -f "${_ml}.maze-new" "${_ml}" && log "Mirror list updated ($(grep -c '^[[:space:]]*Server' "${_ml}") mirrors)"
     else
-        rm -f "${_ml}.maze-new" 2>/dev/null || true
         warn "could not rank the mirrors; keeping the existing mirror list"
     fi
+    rm -f "${_ml}.maze-new" "${_ml}.maze-all" 2>/dev/null || true
 }
 
 sync_upgrade_target() {

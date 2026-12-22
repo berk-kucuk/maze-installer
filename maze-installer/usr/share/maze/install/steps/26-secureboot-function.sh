@@ -313,11 +313,10 @@ SBPLAIN
     #    nothing here should touch NVRAM for a screen that never appears.
     if sb_enabled_live; then
         prepare_first_boot_enrolment "${espdev}"
+        log "Secure Boot configured. Enroll MOK.cer via MokManager on first boot (no password)."
     else
-        log "Secure Boot is off in this firmware: no MokManager screen on the first boot (enroll later if you turn it on: see ENROLLMENT.txt)"
+        log "Secure Boot configured, but it is off in this firmware: no MokManager screen on the first boot (enroll later if you turn it on: see ENROLLMENT.txt)"
     fi
-
-    log "Secure Boot configured. Enroll MOK.cer via MokManager on first boot (no password)."
 }
 
 # Is Secure Boot enforced by the firmware we are running on? Same machine as the

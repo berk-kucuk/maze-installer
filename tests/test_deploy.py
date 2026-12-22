@@ -103,10 +103,21 @@ if cmd == "getent":
     if argv[1] == "passwd":
         print(f"{argv[2]}:x:1000:1000::/home/{argv[2]}:/usr/bin/zsh")
         sys.exit(0)
+if cmd == "reflector" and cfg.get("mirrors"):
+    with open(target + argv[argv.index("--save") + 1], "w") as f:
+        f.write("# comment\n" + "".join(f"Server = https://{m}/$repo/os/$arch\n" for m in cfg["mirrors"]))
 sys.exit(rcmap.get(cmd, 0))
 '''
 
 HOST_STUBS = {
+    # Mirror probe: "mirrors" maps a host to its time, or to null (unreachable).
+    "curl": r'''#!/usr/bin/env python3
+import json, os, sys
+url = sys.argv[-1]
+t = json.loads(os.environ.get("STUB_CFG", "{}")).get("mirrors", {}).get(url.split("/")[2])
+print("000 3.0" if t is None else f"200 {t}", url)
+sys.exit(28 if t is None else 0)
+''',
     "findmnt": r'''#!/usr/bin/env python3
 import json, os, sys
 cfg = json.loads(os.environ.get("STUB_CFG", "{}"))
@@ -1259,6 +1270,27 @@ class TestOptionsPage(DeployHarness):
         self.assertEqual(self.read("etc/pacman.d/mirrorlist"), "Server = https://old.example/$repo/os/$arch\n")
         self.assertIn("could not rank the mirrors", self.out)
         self.assertFalse((self.target / "etc/pacman.d/mirrorlist.maze-new").exists())
+
+    def rank(self, mirrors):
+        self.write("etc/pacman.d/mirrorlist", "Server = https://old.example/$repo/os/$arch\n")
+        self.cfg["mirrors"] = mirrors
+        r = self.run_steps(extra_steps={"50-probe": "pick_fastest_mirrors\n"},
+                           env={"MAZE_OPTIONS": "opt-reflector"})
+        self.assertEqual(r.returncode, 0, self.out)
+        left = [f.name for f in (self.target / "etc/pacman.d").glob("mirrorlist.*")]
+        self.assertEqual(left, [])
+        return self.read("etc/pacman.d/mirrorlist").splitlines()
+
+    def test_the_ten_quickest_mirrors_are_kept_in_order(self):
+        mirrors = {f"m{i}.example": round(3 - i * 0.2, 1) for i in range(12)}
+        mirrors["dead.example"] = None
+        self.assertEqual(self.rank(mirrors),
+                         [f"Server = https://m{i}.example/$repo/os/$arch" for i in range(11, 1, -1)])
+
+    def test_mirrors_are_left_alone_when_hardly_any_answers(self):
+        lines = self.rank({"a.example": 0.1, "b.example": 0.2, "c.example": None, "d.example": None})
+        self.assertEqual(lines, ["Server = https://old.example/$repo/os/$arch"])
+        self.assertIn("could not rank the mirrors", self.out)
 
 
 if __name__ == "__main__":
