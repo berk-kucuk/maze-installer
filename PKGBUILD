@@ -12,7 +12,7 @@
 
 pkgname=maze-installer
 pkgver=2.3.0
-pkgrel=16
+pkgrel=20
 pkgdesc="Maze Linux Calamares installer — launcher, config, branding and deploy-to-target logic"
 arch=('any')
 url="https://mazelinux.com.tr"
@@ -39,6 +39,9 @@ package() {
   # Copy the payload tree (./maze-installer/{etc,usr}/...) into the package root.
   cp -a "${startdir}/maze-installer/etc" "${pkgdir}/etc"
   cp -a "${startdir}/maze-installer/usr" "${pkgdir}/usr"
+  # Never ship bytecode or linter caches left in the source tree.
+  find "${pkgdir}" -type d \( -name '__pycache__' -o -name '.ruff_cache' \
+    -o -name '.mypy_cache' -o -name '.pytest_cache' \) -prune -exec rm -rf {} +
   chmod 755 "${pkgdir}/usr/local/bin/maze-calamares"
   chmod 755 "${pkgdir}/usr/share/maze/install/deploy-to-target.sh"
   chmod 755 "${pkgdir}/usr/share/maze/install/preflight.py"
@@ -46,4 +49,5 @@ package() {
   chmod 755 "${pkgdir}/usr/share/maze/install/sb-enroll-guide.py"
   chmod 755 "${pkgdir}/usr/local/share/maze/calamares-mount-api.sh"
   chmod 755 "${pkgdir}/usr/local/share/maze/calamares-strip-keyfile.sh"
+  chmod 755 "${pkgdir}/usr/local/share/maze/calamares-mask-log.py"
 }

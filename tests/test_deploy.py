@@ -17,6 +17,7 @@ removed, files written, commands issued — not that the code looks right.
 """
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -786,6 +787,39 @@ class TestPacmanConf(DeployHarness):
         self.assertIn("[core]", conf)
         self.assertIn("[extra]", conf)
         self.assertLess(conf.index("[mazelinux]"), conf.index("[core]"))
+        # Main repo first, backup server second, both inside [mazelinux].
+        section = conf[conf.index("[mazelinux]"):conf.index("[core]")]
+        self.assertEqual(re.findall(r"(?m)^Server = (.+)$", section), self.SERVERS)
+
+    SERVERS = ["https://repo.mazelinux.com.tr/packages",
+               "https://repo2.mazelinux.com.tr/packages"]
+
+    def test_repo_is_appended_when_there_is_no_core_section(self):
+        self.write("etc/pacman.conf", "[options]\nColor\n")
+        r = self.run_steps("90-pacman")
+        self.assertEqual(r.returncode, 0, self.out)
+        conf = self.read("etc/pacman.conf")
+        section = conf[conf.index("[mazelinux]"):]
+        self.assertEqual(re.findall(r"(?m)^Server = (.+)$", section), self.SERVERS)
+
+    def test_inherited_repo_section_is_left_alone(self):
+        self.write("etc/pacman.conf", """
+            [options]
+            Color
+
+            [mazelinux]
+            SigLevel = Required DatabaseOptional
+            Server = https://repo.mazelinux.com.tr/packages
+            Server = https://repo2.mazelinux.com.tr/packages
+
+            [core]
+            Include = /etc/pacman.d/mirrorlist
+            """)
+        r = self.run_steps("90-pacman")
+        self.assertEqual(r.returncode, 0, self.out)
+        conf = self.read("etc/pacman.conf")
+        self.assertEqual(conf.count("[mazelinux]"), 1)
+        self.assertEqual(re.findall(r"(?m)^Server = (.+)$", conf), self.SERVERS)
 
 
 class TestSystemSync(DeployHarness):

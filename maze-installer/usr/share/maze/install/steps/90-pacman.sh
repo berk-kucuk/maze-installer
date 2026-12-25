@@ -22,15 +22,17 @@ fi
 # Ship the official Maze repo so installed systems pull Maze packages and
 # updates. Listed before the official repos so Maze's curated builds win.
 # Packages signed with the Maze signing key (mazelinux-keyring).
+# pacman tries servers in order: the main repo (Cloudflare R2) first, the backup
+# server second.
 # Idempotent: skip if the section was already inherited from the live medium's
 # pacman.conf.
 tconf="${TARGET}/etc/pacman.conf"
 if [[ -f "${tconf}" ]] && ! grep -q '^\[mazelinux\]' "${tconf}"; then
     log "Adding Maze Linux repository to target pacman.conf"
     if grep -q '^\[core\]' "${tconf}"; then
-        sed -i '/^\[core\]/i [mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://repo.mazelinux.com.tr/packages\n' "${tconf}"
+        sed -i '/^\[core\]/i [mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://repo.mazelinux.com.tr/packages\nServer = https://repo2.mazelinux.com.tr/packages\n' "${tconf}"
     else
-        printf '\n[mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://repo.mazelinux.com.tr/packages\n' >> "${tconf}"
+        printf '\n[mazelinux]\nSigLevel = Required DatabaseOptional\nServer = https://repo.mazelinux.com.tr/packages\nServer = https://repo2.mazelinux.com.tr/packages\n' >> "${tconf}"
     fi
 fi
 

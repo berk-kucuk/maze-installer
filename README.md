@@ -20,6 +20,7 @@ overlay into a pacman package. This is the "Install Maze Linux" flow.
 | `tests/` | `test_deploy.py`: the steps run against a fake target with stubbed `arch-chroot`/`findmnt`/`cryptsetup`/`objcopy`/…; `test_mazedeploy_module.py`: the Calamares module against a stand-in `libcalamares`; `test_preflight.py`: the preflight on fake machines (Windows ESP, hibernated NTFS, BitLocker, live USB, mounted targets). `python -m unittest discover -s tests`. Run by `publish.sh` before every build |
 | `usr/local/share/maze/calamares-mount-api.sh` | mount-API helper used by the `shellprocess_mountapi` module |
 | `usr/local/share/maze/calamares-strip-keyfile.sh` | keeps the LUKS keyfile out of the initramfs/UKI (`shellprocess_stripkeyfile`) |
+| `usr/local/share/maze/calamares-mask-log.py` | masks the password hash Calamares writes to its session log (`shellprocess_masklog`, right after `users`) |
 | `usr/share/applications/maze-calamares.desktop` | Panel/dock launcher entry |
 | `usr/share/icons/hicolor/*/apps/maze-installer.*` (+ `usr/share/pixmaps/maze-installer.png`) | Installer icon — the Maze mark, whole and centred, its core square lit (OLED, in the Maze app-icon family) and carrying an install sign; every size plus scalable SVG; also Calamares' window icon. Source: `design/installer-icon/gen.py` |
 
