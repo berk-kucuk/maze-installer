@@ -11,8 +11,8 @@
 # current locations so the package is a drop-in for the airootfs files.
 
 pkgname=maze-installer
-pkgver=2.3.0
-pkgrel=25
+pkgver=2.4.0
+pkgrel=1
 pkgdesc="Maze Linux Calamares installer — launcher, config, branding and deploy-to-target logic"
 arch=('any')
 url="https://mazelinux.com.tr"

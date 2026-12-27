@@ -487,6 +487,7 @@ class TestFullRun(DeployHarness):
         self.write("etc/shadow", "root::19000::::::\ntest:$6$x:19000::::::\n")
         self.write("etc/hostname", "maze-test\n")
         self.write("etc/locale.conf", "LANG=en_US.UTF-8\nLC_TIME=tr_TR.UTF-8\n")
+        self.write("etc/default/locale", "LANG=en_US.UTF-8\nLC_TIME=tr_TR.UTF-8\n")
         self.write("etc/kernel/cmdline", "quiet rw rootflags=subvol=/@ cryptdevice=UUID=abc:luks-abc root=/dev/mapper/luks-abc\n")
         self.write("etc/mkinitcpio.conf", "MODULES=()\nFILES=()\nHOOKS=(base udev autodetect modconf keyboard block encrypt filesystems)\n")
         self.write("etc/pacman.conf", "[options]\n#Color\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n")
@@ -508,6 +509,7 @@ class TestFullRun(DeployHarness):
         self.assertTrue(self.read("etc/shadow").startswith("root:!"))
         self.assertFalse((self.target / "etc/sudoers.d/10-maze").exists())
         self.assertNotIn("LC_TIME", self.read("etc/locale.conf"))
+        self.assertFalse((self.target / "etc/default/locale").exists())
         self.assertIn("maze-test", self.read("etc/hosts"))
         self.assertIn("BrowserApplication=firefox.desktop", self.read("home/test/.config/kdeglobals"))
 

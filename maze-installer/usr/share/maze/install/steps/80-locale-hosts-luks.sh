@@ -16,6 +16,11 @@ if [[ -f "${lconf}" ]] && grep -q '^LANG=' "${lconf}"; then
     log "Aligning format locales to the language (${_lang})"
     sed -i '/^LC_/d' "${lconf}"
 fi
+# Calamares writes the same settings to /etc/default/locale, a Debian file nothing
+# on Arch keeps up to date. The system-wide zshrc (grml-zsh-config) reads it after
+# locale.conf, so terminals kept the country's formats, and would keep the old
+# language after it is changed in the system settings.
+rm -f "${TARGET}/etc/default/locale"
 
 # 5d) /etc/hosts: map the hostname so name resolution is clean (and lynis
 # NAME-4404 stops warning). Add the loopback hostname line if missing.
