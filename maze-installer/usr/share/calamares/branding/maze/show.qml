@@ -1,11 +1,15 @@
 /* Maze Linux — Calamares installation slideshow (slideshowAPI 2).
  *
- * Seven 1600x960 slides in two languages (slide-NN.png English,
- * slide-NN.tr.png Turkish), drawn by maze-installer/design/calamares-slides/gen.py
- * (edit the text there and re-render; never edit the PNGs by hand). They are
- * scaled down to the slideshow area (about 880x530 in the 1100x720 window) and
- * letterboxed on the slides' own background colour, so no bars show at other
- * window sizes. mipmap keeps the 2x artwork sharp when it is scaled down.
+ * Seven slides, each in two layers drawn by
+ * maze-installer/design/calamares-slides/render.sh (edit the text in gen.py
+ * there and re-render; never edit the PNGs by hand):
+ *   slide-NN-bg.png                         the maze — FILLS the area, cropped if
+ *                                           need be, so there is never a bar
+ *   slide-NN-text.png / slide-NN-text.tr.png   the words (English / Turkish) —
+ *                                           scaled to fit, so never cut off
+ * Both are 1600x1025, the shape of the slideshow area (888x569) in the default
+ * 1100x720 window, where they line up exactly. mipmap keeps the 2x artwork
+ * sharp when it is scaled down.
  */
 import QtQuick 2.15
 import calamares.slideshow 1.0
@@ -33,7 +37,11 @@ Presentation {
     }
 
     component MazeSlide: Slide {
-        property alias source: image.source
+        id: slide
+        property string number: ""
+        // The words sit on the left, where the maze fades out; both layers
+        // keep to that side. Only the first slide is centred.
+        property int side: Image.AlignLeft
         anchors.fill: parent
 
         Rectangle {
@@ -41,19 +49,29 @@ Presentation {
             color: "#0a0a0b"
         }
         Image {
-            id: image
             anchors.fill: parent
+            source: "slide-" + slide.number + "-bg.png"
+            fillMode: Image.PreserveAspectCrop
+            horizontalAlignment: slide.side
+            clip: true
+            smooth: true
+            mipmap: true
+        }
+        Image {
+            anchors.fill: parent
+            source: "slide-" + slide.number + "-text" + presentation.suffix + ".png"
             fillMode: Image.PreserveAspectFit
+            horizontalAlignment: slide.side
             smooth: true
             mipmap: true
         }
     }
 
-    MazeSlide { source: "slide-01" + presentation.suffix + ".png" }   // welcome
-    MazeSlide { source: "slide-02" + presentation.suffix + ".png" }   // Secure Boot, LUKS, AppArmor
-    MazeSlide { source: "slide-03" + presentation.suffix + ".png" }   // Maze Guard, Maze Cloak, kill switches
-    MazeSlide { source: "slide-04" + presentation.suffix + ".png" }   // Haze, HazeDrop, Entropy Shield
-    MazeSlide { source: "slide-05" + presentation.suffix + ".png" }   // Maze AI, local models
-    MazeSlide { source: "slide-06" + presentation.suffix + ".png" }   // snapshots and rollback
-    MazeSlide { source: "slide-07" + presentation.suffix + ".png" }   // updates and tools
+    MazeSlide { number: "01"; side: Image.AlignHCenter }   // welcome
+    MazeSlide { number: "02" }   // Secure Boot, LUKS, AppArmor
+    MazeSlide { number: "03" }   // Maze Guard, Maze Cloak, kill switches
+    MazeSlide { number: "04" }   // Haze, HazeDrop, Entropy Shield
+    MazeSlide { number: "05" }   // Maze AI, local models
+    MazeSlide { number: "06" }   // snapshots and rollback
+    MazeSlide { number: "07" }   // updates and tools
 }

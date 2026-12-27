@@ -47,6 +47,17 @@ fi
 in_chroot systemctl enable maze-pacman-keyring.service >/dev/null 2>&1 \
     || warn "could not enable maze-pacman-keyring.service"
 
+# 13d) Mark the system packages as explicitly installed. They arrive as
+# dependencies of maze-meta, so removing it with -Rns (or an orphan clean-up
+# after removing it) would take the desktop configuration, the snapshots and the
+# boot chain along. One at a time: -D fails as a whole on a missing name.
+log "Marking the Maze system packages as explicitly installed"
+for _p in "${MAZE_SYSTEM_PACKAGES[@]}"; do
+    in_chroot pacman -Qq "${_p}" >/dev/null 2>&1 || continue
+    in_chroot pacman -D --asexplicit "${_p}" >/dev/null 2>&1 \
+        || warn "could not mark ${_p} as explicitly installed"
+done
+
 log "Maze deployment finished"
 # No `exit` here: the driver prints the summary and decides the exit code
 # (non-zero when a step recorded a CRITICAL problem).

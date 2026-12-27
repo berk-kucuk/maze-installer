@@ -1,10 +1,13 @@
 # @title      NVIDIA proprietary driver
 # @title.tr   NVIDIA sürücüsü
-# @timeout    3600
+# @timeout    7200
 # @weight     6
 # @exports    MAZE_TARGET_SYNCED
 
 # 3a-ter) NVIDIA proprietary driver — only when ticked on the Options page ----
+#
+# The timeout covers the FULL system update as well: when the driver is ticked it
+# happens here, not in 92, so it must be no shorter than that step's.
 #
 # Maze installs the open-source stack (mesa + nouveau) by default; this is the
 # opt-in path, done the way `maze-gpu-driver --nvidia` does it on an installed

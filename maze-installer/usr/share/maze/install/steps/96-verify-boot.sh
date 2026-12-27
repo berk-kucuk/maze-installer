@@ -30,6 +30,45 @@ fi
 # status file. (maze_status.secure_boot_chain_signed() also live-checks this
 # same thing later, from the installed system's Security tab — this is the
 # install-time half of that same guarantee.)
+# What fails the installation here (critical) and what only warns:
+#   - an image, the menu or shim is MISSING or cut short: nothing to start, with
+#     Secure Boot on or off -> critical;
+#   - everything is there but not validly signed: with Secure Boot on in this
+#     firmware the machine does not start -> critical; with it off it starts, so
+#     it is a warning.
+_sb_sig_ok() { # certificate image
+    # The strict test from maze-secureboot (sbcheck.sh): `sbverify --cert`
+    # alone also accepts images signed by a foreign key with an intermediate CA.
+    # MAZE_SBCHECK_LIB: the tests point it away (their images are fakes).
+    local lib="${MAZE_SBCHECK_LIB:-/usr/lib/maze-secureboot/sbcheck.sh}"
+    [[ -n "${MAZE_SBCHECK_LIB:-}" || -r "${lib}" ]] || lib="${TARGET}/usr/lib/maze-secureboot/sbcheck.sh"
+    if [[ -r "${lib}" ]]; then
+        # shellcheck source=/dev/null
+        ( . "${lib}"; maze_signed_by "$2" "$1" )
+    else
+        sbverify --cert "$1" "$2" >/dev/null 2>&1
+    fi
+}
+# This install's unified image of kernel $2 on the ESP $1. Its own first (named
+# by its entry token or machine id, with or without a boot counter): another
+# Maze install on the same ESP can have an image of the same kernel version.
+_uki_of() {
+    local tok f
+    tok="$(cat "${TARGET}/etc/kernel/entry-token" 2>/dev/null || cat "${TARGET}/etc/machine-id" 2>/dev/null)"
+    tok="${tok//[[:space:]]/}"
+    for f in ${tok:+"$1/EFI/Linux/${tok}-$2".efi "$1/EFI/Linux/${tok}-$2"+*.efi} \
+             "$1"/EFI/Linux/*-"$2".efi "$1"/EFI/Linux/*-"$2"+*.efi; do
+        [[ -f "${f}" ]] && { printf '%s\n' "${f}"; return 0; }
+    done
+    return 1
+}
+_installed_kernels() {
+    local d
+    for d in "${TARGET}"/usr/lib/modules/*/; do
+        [[ -f "${d}vmlinuz" ]] || continue
+        d="${d%/}"; printf '%s\n' "${d##*/}"
+    done | sort -V
+}
 if [[ -n "${MAZE_SB_ESP}" ]]; then
     _sb_crt="${TARGET}/var/lib/maze-secureboot/MOK.crt"
     _esp_dir="${TARGET}${MAZE_SB_ESP}"
@@ -44,65 +83,41 @@ if [[ -n "${MAZE_SB_ESP}" ]]; then
         _menu="${_esp_dir}/EFI/maze/grubx64.efi"
         _dk="$(tr -d '[:space:]' < "${_esp_dir}/EFI/maze/default-kernel" 2>/dev/null)"
         _grub="${_esp_dir}/EFI/Linux/(no image for the default kernel ${_dk:-?})"
-        if [[ -n "${_dk}" ]]; then
-            for _f in "${_esp_dir}"/EFI/Linux/*-"${_dk}".efi "${_esp_dir}"/EFI/Linux/*-"${_dk}"+*.efi; do
-                [[ -f "${_f}" ]] && { _grub="${_f}"; break; }
-            done
-        fi
+        [[ -n "${_dk}" ]] && _grub="$(_uki_of "${_esp_dir}" "${_dk}" || printf '%s\n' "${_grub}")"
     fi
     _sb_status_file="${TARGET}/var/lib/maze-secureboot/SIGNING-STATUS.txt"
-    _sb_ok=1
-    _sb_reason=""
+    _boot_status_file="${TARGET}/var/lib/maze-secureboot/BOOT-STATUS.txt"
+    _boot_missing=""        # a part the machine cannot start without
+    _sb_reason=""           # signing only
 
-    [[ -r "${_sb_crt}" ]] || { _sb_ok=0; _sb_reason="no MOK certificate was generated"; }
-    if [[ "${_sb_ok}" -eq 1 ]]; then
-        [[ -f "${_shim}" ]] || { _sb_ok=0; _sb_reason="shim (${_shim#"${_esp_dir}"/}) was not installed to the ESP"; }
-    fi
-    if [[ "${_sb_ok}" -eq 1 && -n "${_menu}" ]]; then
-        [[ -f "${_menu}" ]] || { _sb_ok=0; _sb_reason="the boot menu (EFI/maze/grubx64.efi) was never produced"; }
-    fi
-    if [[ "${_sb_ok}" -eq 1 ]]; then
-        [[ -f "${_grub}" ]] || { _sb_ok=0; _sb_reason="the signed UKI of the default kernel (${_grub#"${_esp_dir}"/}) was never produced"; }
-    fi
-    # The strict test from maze-secureboot (sbcheck.sh): `sbverify --cert`
-    # alone also accepts images signed by a foreign key with an intermediate CA.
-    _sb_sig_ok() {
-        # MAZE_SBCHECK_LIB: the tests point it away (their images are fakes).
-        local lib="${MAZE_SBCHECK_LIB:-/usr/lib/maze-secureboot/sbcheck.sh}"
-        [[ -n "${MAZE_SBCHECK_LIB:-}" || -r "${lib}" ]] || lib="${TARGET}/usr/lib/maze-secureboot/sbcheck.sh"
-        if [[ -r "${lib}" ]]; then
-            # shellcheck source=/dev/null
-            ( . "${lib}"; maze_signed_by "$2" "$1" )
-        else
-            sbverify --cert "$1" "$2" >/dev/null 2>&1
-        fi
-    }
-    if [[ "${_sb_ok}" -eq 1 && -n "${_menu}" ]] && ! _sb_sig_ok "${_sb_crt}" "${_menu}"; then
-        _sb_ok=0; _sb_reason="the boot menu (EFI/maze/grubx64.efi) does NOT verify against the MOK certificate"
-    fi
-    if [[ "${_sb_ok}" -eq 1 ]] && ! _sb_sig_ok "${_sb_crt}" "${_grub}"; then
-        _sb_ok=0; _sb_reason="${_grub#"${_esp_dir}"/} exists but does NOT verify against the MOK certificate"
+    if [[ ! -s "${_shim}" ]]; then
+        _boot_missing="shim (${_shim#"${_esp_dir}"/}) was not installed to the ESP"
+    elif [[ -n "${_menu}" && ! -s "${_menu}" ]]; then
+        _boot_missing="the boot menu (EFI/maze/grubx64.efi) was never produced"
+    elif [[ ! -s "${_grub}" ]]; then
+        _boot_missing="the signed UKI of the default kernel (${_grub#"${_esp_dir}"/}) was never produced"
+    elif [[ ! -r "${_sb_crt}" ]]; then
+        _sb_reason="no MOK certificate was generated"
+    elif [[ -n "${_menu}" ]] && ! _sb_sig_ok "${_sb_crt}" "${_menu}"; then
+        _sb_reason="the boot menu (EFI/maze/grubx64.efi) does NOT verify against the MOK certificate"
+    elif ! _sb_sig_ok "${_sb_crt}" "${_grub}"; then
+        _sb_reason="${_grub#"${_esp_dir}"/} exists but does NOT verify against the MOK certificate"
     fi
 
-    # --- Does grubx64.efi boot the kernel that is actually installed? --------
+    # --- Does the image boot the kernel that is actually installed? ----------
     # Every check above can pass on a machine that will not boot at all: a
-    # perfectly MOK-signed grubx64.efi built from an OLD kernel's UKI verifies
-    # fine, but the kernel inside it has no /usr/lib/modules directory on disk,
-    # so not one module loads — vfat included, which is why /boot cannot even be
-    # mounted afterwards to work out what happened. Signature validity and boot
-    # validity are different questions, and only the first was ever asked here.
+    # perfectly MOK-signed image of an OLD kernel verifies fine, but the kernel
+    # inside it has no /usr/lib/modules directory on disk, so not one module
+    # loads — vfat included, which is why /boot cannot even be mounted
+    # afterwards to work out what happened. Signature validity and boot validity
+    # are different questions, and only the first was ever asked here.
     #
     # This failure is also strictly worse than a signing failure: turning Secure
     # Boot off does not rescue it, so it gets its own message.
-    _kver_installed="$(
-        for _d in "${TARGET}"/usr/lib/modules/*/; do
-            [[ -f "${_d}vmlinuz" ]] || continue
-            _d="${_d%/}"; printf '%s\n' "${_d##*/}"
-        done | sort -V | tail -1
-    )"
+    _kver_installed="$(_installed_kernels | tail -1)"
     # A pinned default (Options page "LTS kernel by default", or the Kernel
-    # Switcher) is what maze-sb-sign puts in grubx64.efi — expect that kernel
-    # instead of the newest, the same rule maze-gpu-driver's check uses.
+    # Switcher) is what the boot menu starts — expect that kernel instead of the
+    # newest, the same rule maze-gpu-driver's check uses.
     _pin=""
     [[ -r "${TARGET}/etc/maze/kernel-default" ]] && _pin="$(tr -d '[:space:]' < "${TARGET}/etc/maze/kernel-default")"
     if [[ -n "${_pin}" ]]; then
@@ -129,7 +144,10 @@ if [[ -n "${MAZE_SB_ESP}" ]]; then
         fi
     fi
 
-    if [[ -z "${_kver_installed}" || -z "${_grub_kver}" ]]; then
+    _boot_wrong=""
+    if [[ -n "${_boot_missing}" ]]; then
+        :
+    elif [[ -z "${_kver_installed}" || -z "${_grub_kver}" ]]; then
         warn "Boot check: could not compare the boot image against the installed kernel (skipped)"
     elif [[ "${_grub_kver}" == "${_kver_installed}" ]]; then
         log "Boot check: ${_grub##*/} boots ${_grub_kver} — matches the installed kernel"
@@ -141,73 +159,98 @@ if [[ -n "${MAZE_SB_ESP}" ]]; then
         warn "  The system will boot (that kernel's modules are present), just not on the newest kernel."
         warn "  To move it forward: kernel-install add ${_kver_installed} /usr/lib/modules/${_kver_installed}/vmlinuz"
     else
-        critical "boot image carries kernel ${_grub_kver}, but ${_kver_installed} is installed — this install will NOT boot (details: /var/lib/maze-secureboot/BOOT-STATUS.txt)"
-        warn "=================================================================="
-        warn "BOOT CHECK FAILED — this install will NOT boot."
-        warn "  grubx64.efi boots kernel : ${_grub_kver}"
-        warn "  kernel installed on disk : ${_kver_installed}"
-        warn "  ${_grub_kver} has NO modules on disk — nothing will load, not even vfat."
-        warn "Turning Secure Boot OFF does NOT help; the boot image itself is wrong."
-        warn "Fix from a live/chroot environment:"
-        warn "  kernel-install add ${_kver_installed} /usr/lib/modules/${_kver_installed}/vmlinuz"
-        warn "  maze-sb-sign ${MAZE_SB_ESP} --force-bootloader"
-        warn "=================================================================="
-        install -Dm644 /dev/stdin "${TARGET}/var/lib/maze-secureboot/BOOT-STATUS.txt" <<BOOTSTATUS
-Maze Linux — boot image does NOT match the installed kernel
-=============================================================
-
-  grubx64.efi boots kernel : ${_grub_kver}
-  kernel installed on disk : ${_kver_installed}
-
-The ESP is carrying a boot image for a kernel that is not the one installed.
-That kernel's modules are not on disk, so nothing loads at boot — including
-vfat, which is why /boot cannot be mounted to investigate. Disabling Secure
-Boot does NOT work around this.
-
-Boot the live ISO, unlock and mount the install, chroot in, then run:
-
-    kernel-install add ${_kver_installed} /usr/lib/modules/${_kver_installed}/vmlinuz
-    maze-sb-sign ${MAZE_SB_ESP} --force-bootloader
-
-Verify before rebooting — these two must report the same version:
-
-    objcopy -O binary --only-section=.uname /boot/EFI/BOOT/grubx64.efi /dev/stdout
-    ls /usr/lib/modules/
-BOOTSTATUS
+        _boot_wrong="the boot image carries kernel ${_grub_kver}, but ${_kver_installed} is installed (${_grub_kver} has no modules on disk)"
     fi
 
-    if [[ "${_sb_ok}" -eq 1 ]]; then
+    # The other kernels: each one is an entry of the boot menu, and the one to
+    # fall back to when the default does not start.
+    while IFS= read -r _k; do
+        [[ -n "${_k}" && "${_k}" != "${_grub_kver}" ]] || continue
+        if ! _ku="$(_uki_of "${_esp_dir}" "${_k}")"; then
+            [[ -n "${_menu}" ]] && warn "Boot check: kernel ${_k} is installed but has no boot image; it is missing from the boot menu"
+        elif [[ -r "${_sb_crt}" ]] && ! _sb_sig_ok "${_sb_crt}" "${_ku}"; then
+            warn "Boot check: ${_ku##*/} is not validly signed; that kernel does not start with Secure Boot on"
+        fi
+    done < <(_installed_kernels)
+
+    if [[ -n "${_boot_missing}${_boot_wrong}" ]]; then
+        critical "${_boot_missing:-${_boot_wrong}} — this install will NOT boot, with Secure Boot on or off (details: /var/lib/maze-secureboot/BOOT-STATUS.txt)"
+        warn "Is the EFI partition full? Free space there: $(df -h --output=avail "${_esp_dir}" 2>/dev/null | tail -n 1 | tr -d ' ')"
+        install -Dm644 /dev/stdin "${_boot_status_file}" <<BOOTSTATUS
+Maze Linux — this installation cannot start yet
+===============================================
+
+Reason: ${_boot_missing:-${_boot_wrong}}
+
+Turning Secure Boot off does NOT work around this: a part of the boot chain is
+missing or belongs to a kernel that is not installed.
+
+Boot the Maze live medium, unlock and mount this system, chroot into it, and
+make sure the EFI partition (${MAZE_SB_ESP}) is mounted and not full. Then run:
+
+    kernel-install add ${_kver_installed:-<kernel version>} /usr/lib/modules/${_kver_installed:-<kernel version>}/vmlinuz
+    maze-sb-sign --force-bootloader ${MAZE_SB_ESP}
+
+Check before you restart:
+
+    maze-boot-check
+
+This file is removed automatically once maze-sb-sign succeeds.
+BOOTSTATUS
+    else
+        rm -f "${_boot_status_file}" 2>/dev/null || true
+    fi
+
+    if [[ -n "${_boot_missing}" ]]; then
+        :       # said above; the signature of a missing image is not the problem
+    elif [[ -z "${_sb_reason}" ]]; then
         log "Secure Boot: VERIFIED — ${_menu:+the boot menu and }${_grub##*/} validly signed (ESP=${MAZE_SB_ESP})"
         rm -f "${_sb_status_file}" 2>/dev/null || true
     else
-        warn "=================================================================="
-        warn "Secure Boot: SIGNING VERIFICATION FAILED — ${_sb_reason}"
-        warn "The system WILL FAIL TO BOOT if Secure Boot is enabled in firmware."
-        warn "It boots normally with Secure Boot OFF. Details written to:"
-        warn "  /var/lib/maze-secureboot/SIGNING-STATUS.txt"
-        warn "Fix from a live/chroot environment: maze-sb-sign ${MAZE_SB_ESP} --force-bootloader"
-        warn "=================================================================="
+        if sb_enabled_live; then
+            critical "Secure Boot is ON in this firmware and ${_sb_reason} — this install will NOT start until it is signed or Secure Boot is turned off (details: /var/lib/maze-secureboot/SIGNING-STATUS.txt)"
+        else
+            warn "Secure Boot: SIGNING VERIFICATION FAILED — ${_sb_reason}"
+            warn "  The system starts with Secure Boot OFF, as it is now; it will not start if Secure Boot is turned on."
+            warn "  Fix from the installed system: sudo maze-sb-sign --force-bootloader ${MAZE_SB_ESP}"
+        fi
         install -Dm644 /dev/stdin "${_sb_status_file}" <<SBSTATUS
 Maze Linux — Secure Boot signing FAILED at install time
 =========================================================
 
 Reason: ${_sb_reason}
 
-This machine's boot chain (shim -> grubx64.efi) is NOT validly signed. It will
-boot normally as long as Secure Boot stays OFF in firmware. If you enable
-Secure Boot, the firmware will refuse to boot with a "Security Violation" (or
-similar) error.
+This machine starts normally as long as Secure Boot is OFF in the firmware. With
+Secure Boot on, the firmware refuses to start it ("Security Violation" or a
+similar message).
 
-To fix it, boot the live ISO (or chroot into this install) and run:
+To fix it, start Maze with Secure Boot off and run:
 
-    maze-sb-sign ${MAZE_SB_ESP} --force-bootloader
+    sudo maze-sb-sign --force-bootloader ${MAZE_SB_ESP}
 
-Then re-check from the installed system:
+Then check:
 
-    sbverify --cert /var/lib/maze-secureboot/MOK.crt /boot/EFI/BOOT/grubx64.efi
+    sudo maze-boot-check
 
-This file is removed automatically the next time signing succeeds.
+This file is removed automatically once maze-sb-sign succeeds.
 SBSTATUS
+    fi
+elif is_uefi; then
+    # 75-secure-boot did not get as far as finding an ESP or creating a key.
+    # Calamares' plain systemd-boot may still start the machine, if there is an
+    # image to start and Secure Boot is off.
+    _any_uki=""
+    for _esp_dir in "${TARGET}/boot" "${TARGET}/efi" "${TARGET}/boot/efi"; do
+        while IFS= read -r _k; do
+            [[ -n "${_k}" ]] && _any_uki="$(_uki_of "${_esp_dir}" "${_k}")" && break 2
+        done < <(_installed_kernels)
+    done
+    if [[ -z "${_any_uki}" ]]; then
+        critical "there is no boot image for any installed kernel on the EFI partition — this install will NOT boot"
+    elif sb_enabled_live; then
+        critical "Secure Boot is ON in this firmware, but it could not be set up for this install (see 75-secure-boot) — it will NOT start until Secure Boot is turned off"
+    else
+        warn "Secure Boot was not set up for this install; it starts only with Secure Boot off (later: sudo maze-sb-sign --force-bootloader)"
     fi
 fi
 

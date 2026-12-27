@@ -9,7 +9,7 @@ overlay into a pacman package. This is the "Install Maze Linux" flow.
 | ---- | -------- |
 | `usr/local/bin/maze-calamares` | Launcher (XWayland + pkexec; refuses legacy BIOS boot; runs the preflight warning before Calamares opens) |
 | `etc/calamares/` | `settings.conf` + all module configs |
-| `usr/share/calamares/branding/maze/` | True-black OLED Calamares branding; the installation slideshow in English (`slide-NN.png`) and Turkish (`slide-NN.tr.png`), picked by the installer's language — regenerate both with `design/calamares-slides/gen.py BRANDING_DIR en|tr` + `rsvg-convert` |
+| `usr/share/calamares/branding/maze/` | True-black OLED Calamares branding; the installation slideshow in English (`slide-NN-text.png`) and Turkish (`slide-NN-text.tr.png`) over a shared background (`slide-NN-bg.png`), picked by the installer's language — redraw them and `welcome.png` with `design/calamares-slides/render.sh` |
 | `usr/share/calamares/branding/maze/calamares-{sidebar,navigation}.qml` | QML panels: numbered stepper with check marks and overall progress on the left; Cancel / Back / Next (Next is the one primary button) at the bottom. "Show log" opens the live debug log |
 | `usr/lib/calamares/modules/mazedeploy/` | Calamares job module that runs `deploy-to-target.sh` **one step at a time**: the progress bar shows `[n/N] step title · warnings — what it is doing now`, every output line goes to the Calamares log, and a failure names the step and where its log is |
 | `etc/calamares/modules/netinstall_mazeoptions.conf` | The **Options** page (after Users): security features (AppArmor, firewalld, auditd, ClamAV), services (Ollama, Tor, CUPS, Bluetooth, SSH server), the AUR app (ONLYOFFICE), a VPN (Mullvad — recommended — or Proton — free plan; neither ticked, installed from `[extra]`, Mullvad's daemon enabled), an optional NVIDIA proprietary driver (Turing and newer, off by default; `58-nvidia-driver`, the same prebuilt-module approach as `maze-gpu-driver`), the default kernel (`linux`, or `linux-lts` pinned by `72-default-kernel` — also chosen automatically when NVIDIA is the only GPU and the proprietary driver is not installed), fastest mirrors (reflector) and verbose boot. Calamares' netinstall tree is used for its check boxes only — nothing is installed from it; `mazedeploy` hands the choices to the steps as `MAZE_OPTIONS` (`maze_option NAME on|off` in the steps). Defaults equal the behaviour from before the page: an untouched page changes nothing. Unticked services and security features are disabled, unticked apps removed |
@@ -41,13 +41,14 @@ your own gets it the same way once its `pacman.conf` has the repository:
 ```ini
 [mazelinux]
 SigLevel = Required DatabaseOptional
-Server = https://mazerepo.berkkucukk.com.tr/packages
+Server = https://repo.mazelinux.com.tr/packages
+Server = https://repo2.mazelinux.com.tr/packages
 ```
 
 The build host must trust the Maze signing key (`7C4D515A6B930CB04794CEF6147C8159B3E2EE5F`):
 
 ```bash
-curl -O https://mazerepo.berkkucukk.com.tr/packages/mazelinux.gpg
+curl -O https://repo.mazelinux.com.tr/packages/mazelinux.gpg
 sudo pacman-key --add mazelinux.gpg
 sudo pacman-key --lsign-key 7C4D515A6B930CB04794CEF6147C8159B3E2EE5F
 ```

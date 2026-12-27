@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import textwrap
 import unittest
 from pathlib import Path
@@ -218,7 +219,10 @@ class DeployHarness(unittest.TestCase):
                  MAZE_STEP_DIR=str(stepdir),
                  # The fake boot images are not really signed: keep the strict
                  # signature check of the build machine out of these tests.
-                 MAZE_SBCHECK_LIB="/nonexistent/sbcheck.sh")
+                 MAZE_SBCHECK_LIB="/nonexistent/sbcheck.sh",
+                 # The target is a plain directory; and never the real /run.
+                 MAZE_ALLOW_PLAIN_TARGET="1",
+                 MAZE_INSTALL_RUNDIR=str(self.tmp / "run"))
         e.update(env or {})
         r = subprocess.run(["bash", str(DRIVER), str(self.target), security, ""],
                            env=e, capture_output=True, text=True, timeout=120)
@@ -289,6 +293,61 @@ class TestDriver(DeployHarness):
         self.assertFalse((self.target / "var/lib/pacman/db.lck").exists())
         self.assertIn("[50-hang] removed the pacman lock",
                       self.read("var/log/maze-install-summary.txt"))
+
+    def test_an_unmounted_target_is_refused(self):
+        r = self.run_steps(extra_steps={"50-probe": 'touch "${TARGET}/ran"\n'},
+                           env={"MAZE_ALLOW_PLAIN_TARGET": ""})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing is mounted", self.out)
+        self.assertFalse((self.target / "ran").exists())
+
+    def test_a_critical_problem_counts_even_when_it_cannot_be_recorded(self):
+        # The new system's disk is full: critical.txt stays empty.
+        r = self.run_steps(extra_steps={"50-probe": 'MAZE_CRITICAL_FILE=/dev/full\ncritical "disk full"\n'})
+        self.assertEqual(r.returncode, 1, self.out)
+        self.assertIn("@@maze-step 50-probe critical", self.out)
+
+    def test_a_stopped_steps_children_are_killed_too(self):
+        # A child in its own session that ignores TERM and holds the output, as
+        # a hung pacman under arch-chroot (PID 1 of its namespace) does.
+        mark = self.tmp / "alive"
+        body = ("# @timeout 1\nsetsid bash -c 'trap \"\" TERM; for i in $(seq 40); do sleep 0.5; "
+                f"touch \"{mark}\"; done' &\nsleep 30\n")
+        t0 = time.monotonic()
+        r = self.run_steps(extra_steps={"50-hang": body})
+        self.assertEqual(r.returncode, 1)
+        self.assertLess(time.monotonic() - t0, 15, "waited for the leftover process")
+        mark.unlink(missing_ok=True)
+        time.sleep(1.2)
+        self.assertFalse(mark.exists(), "the leftover process is still running")
+
+    def test_a_repair_run_keeps_the_problems_of_the_other_steps(self):
+        steps = {"50-bad": 'critical "still broken"\nwarn "w50"\n',
+                 "60-fixme": '[[ -e "${TARGET}/fixed" ]] || critical "fix me"\n'}
+        self.assertEqual(self.run_steps(extra_steps=steps).returncode, 1)
+        self.write("fixed", "")
+        r = self.run_steps(extra_steps=steps, env={"MAZE_DEPLOY_STEPS": "60-fixme"})
+        self.assertEqual(r.returncode, 1, self.out)
+        crit = self.read("var/log/maze-installer/critical.txt")
+        self.assertIn("still broken", crit)
+        self.assertNotIn("fix me", crit)
+        self.assertEqual(self.read("var/log/maze-installer/steps.tsv").count("60-fixme"), 1)
+
+    def test_the_first_start_guide_is_held_back_until_the_install_is_good(self):
+        run = self.tmp / "run"
+        steps = {"50-flag": 'mkdir -p "${MAZE_INSTALL_RUNDIR}"; echo lang=tr > "${MAZE_INSTALL_RUNDIR}/sb-enroll-notice"\n',
+                 "60-fixme": '[[ -e "${TARGET}/fixed" ]] || critical "fix me"\n'}
+        self.run_steps(extra_steps=steps)
+        self.assertFalse((run / "sb-enroll-notice").exists())
+        self.write("fixed", "")
+        self.assertEqual(self.run_steps(extra_steps=steps, env={"MAZE_DEPLOY_STEPS": "60-fixme"}).returncode, 0)
+        self.assertTrue((run / "sb-enroll-notice").exists())
+
+    def test_the_nvidia_step_allows_a_full_system_update(self):
+        def t(n):
+            f = next(STEPS.glob(n + "-*.sh")).read_text()
+            return int(re.search(r"(?m)^# @timeout\s+(\d+)", f).group(1))
+        self.assertGreater(t("58"), t("92"))
 
     def test_only_exported_values_reach_the_next_step(self):
         r = self.run_steps(extra_steps={
@@ -432,10 +491,14 @@ class TestFullRun(DeployHarness):
         self.write("etc/mkinitcpio.conf", "MODULES=()\nFILES=()\nHOOKS=(base udev autodetect modconf keyboard block encrypt filesystems)\n")
         self.write("etc/pacman.conf", "[options]\n#Color\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n")
         self.write("boot/loader/loader.conf", "timeout 3\n")
+        self.write("usr/lib/modules/7.0.0-arch1-1/pkgbase", "linux\n")
+        self.write("usr/lib/modules/7.0.0-arch1-1/vmlinuz", "k\n")
+        self.write("boot/EFI/Linux/abc-7.0.0-arch1-1.efi", "MZ image\n")
         self.write("home/test/.config/kdeglobals", "[General]\nBrowserApplication=chromium.desktop\n")
         self.write("etc/sudoers.d/10-maze", "%wheel ALL=(ALL) NOPASSWD: ALL\n")
         r = self.run_steps(*[f.stem for f in STEPS.glob("*.sh")],
-                           env={"MAZE_BOOT_GPU_DRV": "i915"})
+                           env={"MAZE_BOOT_GPU_DRV": "i915",
+                                "MAZE_EFIVARS_DIR": str(self.tmp / "no-efivars")})
         self.assertNotIn("unbound variable", self.out)
         self.assertNotIn("command not found", self.out)
         self.assertEqual(r.returncode, 0, self.out[-4000:])
@@ -522,6 +585,33 @@ class TestUserHomes(DeployHarness):
         self.assertEqual(r.returncode, 0, self.out)
         self.assertEqual(list(outside.iterdir()), [], "root wrote through ~/.config")
         self.assertIn("symlinks: ~/.config", self.out)
+
+    def test_a_kept_home_keeps_its_own_zshrc(self):
+        self.write("etc/skel/.zshrc", "# Maze\n")
+        self.write("home/test/.zshrc", "my aliases\n")
+        self.run_steps("28-browser-functions", "50-user-homes")
+        self.assertEqual(self.read("home/test/.zshrc"), "# Maze\n")
+        self.assertEqual(self.read("home/test/.zshrc.before-maze"), "my aliases\n")
+        self.run_steps("28-browser-functions", "50-user-homes")
+        self.assertEqual(self.read("home/test/.zshrc.before-maze"), "my aliases\n")
+
+    def test_a_planted_temp_link_is_not_written_through(self):
+        victim = self.write("etc/victim", "keep\n", 0o600)
+        self.write("home/test/.config/mimeapps.list", "[Default Applications]\n")
+        (self.target / "home/test/.config/mimeapps.list.maze-tmp").symlink_to(victim)
+        self.run_steps("28-browser-functions", "50-user-homes")
+        self.assertEqual(victim.read_text(), "keep\n")
+        self.assertIn("firefox", self.read("home/test/.config/mimeapps.list"))
+
+    def test_a_linked_ssh_folder_is_left_alone(self):
+        d = self.target / "etc/other"
+        d.mkdir()
+        (d / "f").write_text("x")
+        d.chmod(0o755); (d / "f").chmod(0o644)
+        (self.target / "home/test").mkdir(parents=True, exist_ok=True)
+        (self.target / "home/test/.ssh").symlink_to(d)
+        self.run_steps("28-browser-functions", "50-user-homes")
+        self.assertEqual((d.stat().st_mode & 0o777, (d / "f").stat().st_mode & 0o777), (0o755, 0o644))
 
     def test_ghost_is_kept_out_of_the_maze_app_groups(self):
         self.write("etc/passwd", self.PASSWD)
@@ -738,6 +828,15 @@ class TestCmdlineAndInitramfs(DeployHarness):
         self.assertIn("pacman -D --asexplicit linux-headers", calls)
         self.assertNotIn("pacman -D --asexplicit linux-lts-headers", calls)
 
+    def test_system_packages_are_marked_explicit(self):
+        self.prepare()
+        self.cfg["installed"] = ["maze-meta", "maze-tools", "linux-lts", "maze-ai"]
+        r = self.run_steps("98-keyring-final")
+        self.assertEqual(r.returncode, 0, self.out)
+        marked = {c.split()[-1] for c in self.chroot_calls() if c.startswith("pacman -D --asexplicit")}
+        # Not the apps (they stay removable), and nothing that is missing.
+        self.assertEqual(marked, {"maze-meta", "maze-tools", "linux-lts"})
+
     def test_a_missing_encrypt_hook_is_forced_in(self):
         self.prepare(hooks="base udev autodetect microcode modconf keyboard block filesystems")
         r = self.run_steps("60-gpu-keyboard", "65-initramfs", "70-cmdline-uki", env={"MAZE_BOOT_GPU_DRV": "i915"})
@@ -862,7 +961,9 @@ class TestBootVerification(DeployHarness):
         self.esp_image()
         (self.target / "boot/EFI/BOOT").mkdir(parents=True)
         (self.target / "boot/EFI/BOOT/grubx64.efi.maze-kver").write_text("7.0.0-arch1-1\n")
-        r = self.run_steps("26-secureboot-function", "96-verify-boot", extra_steps=self.LUKS)
+        self.write("usr/lib/modules/7.0.0-arch1-1/vmlinuz", "k\n")
+        r = self.run_steps("26-secureboot-function", "96-verify-boot", extra_steps=self.LUKS,
+                           env={"MAZE_EFIVARS_DIR": str(self.tmp / "no-efivars")})
         self.assertEqual(r.returncode, 0, self.out)
         self.assertIn("no keyfile inside the 1 boot image(s)", self.out)
         self.assertNotIn("could not be inspected", self.out)
@@ -928,6 +1029,139 @@ class TestBootVerification(DeployHarness):
         self.run_steps("26-secureboot-function", "96-verify-boot",
                        extra_steps={"61-sb": '# @exports MAZE_SB_ESP ROOT_IS_LUKS\nMAZE_SB_ESP="/boot"\nROOT_IS_LUKS=0\n'})
         self.assertIn("the boot menu (EFI/maze/grubx64.efi) was never produced", self.out)
+        self.assertIn("this install will NOT boot", self.out)
+
+    SB = {"61-sb": '# @exports MAZE_SB_ESP ROOT_IS_LUKS\nMAZE_SB_ESP="/boot"\nROOT_IS_LUKS=0\n'}
+
+    def good_chain(self, kver="7.3.6-arch1-1"):
+        self.esp_image("boot/EFI/maze/grubx64.efi")
+        self.esp_image(f"boot/EFI/Linux/abc-{kver}.efi")
+        self.write("boot/EFI/maze/shimx64.efi", "shim\n")
+        self.write("boot/EFI/maze/default-kernel", kver + "\n")
+        self.write("var/lib/maze-secureboot/layout", "maze\n")
+        self.write("var/lib/maze-secureboot/MOK.crt", "crt\n")
+        self.write(f"usr/lib/modules/{kver}/pkgbase", "linux\n")
+        self.write(f"usr/lib/modules/{kver}/vmlinuz", "k\n")
+        self.cfg["uname"] = kver
+
+    def verify(self, sb_on=False, extra=None):
+        efivars = self.tmp / "efivars"
+        efivars.mkdir(exist_ok=True)
+        (efivars / "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c").write_bytes(
+            b"\x06\0\0\0" + (b"\1" if sb_on else b"\0"))
+        return self.run_steps("26-secureboot-function", "96-verify-boot",
+                              extra_steps=self.SB if extra is None else extra,
+                              env={"MAZE_EFIVARS_DIR": str(efivars)})
+
+    def test_a_missing_part_fails_the_install_whatever_secure_boot_says(self):
+        for gone in ("EFI/maze/shimx64.efi", "EFI/maze/grubx64.efi", "EFI/Linux/abc-7.3.6-arch1-1.efi"):
+            self.good_chain()
+            (self.target / "boot" / gone).unlink()
+            self.assertEqual(self.verify().returncode, 1, gone + self.out)
+            text = self.read("var/lib/maze-secureboot/BOOT-STATUS.txt")
+            self.assertIn("maze-boot-check", text)
+            self.assertFalse((self.target / "var/lib/maze-secureboot/SIGNING-STATUS.txt").exists(), gone)
+        self.good_chain()                   # repaired: the note goes
+        self.assertEqual(self.verify().returncode, 0, self.out)
+        self.assertFalse((self.target / "var/lib/maze-secureboot/BOOT-STATUS.txt").exists())
+
+    def test_an_unsigned_chain_is_critical_only_with_secure_boot_on(self):
+        self.good_chain()
+        (self.bin / "sbverify").write_text("#!/bin/sh\nexit 1\n")
+        self.assertEqual(self.verify(sb_on=False).returncode, 0, self.out)
+        self.assertIn("SIGNING VERIFICATION FAILED", self.out)
+        self.assertEqual(self.verify(sb_on=True).returncode, 1, self.out)
+        self.assertIn("Secure Boot is ON", self.out)
+        self.assertIn("sudo maze-boot-check", self.read("var/lib/maze-secureboot/SIGNING-STATUS.txt"))
+
+    def test_no_secure_boot_setup_at_all(self):
+        self.good_chain()
+        none = {"61-sb": "# @exports ROOT_IS_LUKS\nROOT_IS_LUKS=0\n"}
+        self.assertEqual(self.verify(extra=none).returncode, 0, self.out)
+        self.assertEqual(self.verify(sb_on=True, extra=none).returncode, 1, self.out)
+        shutil.rmtree(self.target / "boot/EFI/Linux")
+        self.assertEqual(self.verify(extra=none).returncode, 1, self.out)
+        self.assertIn("no boot image for any installed kernel", self.out)
+
+    def test_this_installs_image_is_checked_not_another_maze_on_the_esp(self):
+        self.good_chain()
+        self.write("etc/machine-id", "fff\n")
+        self.esp_image("boot/EFI/Linux/fff-7.3.6-arch1-1+3.efi")
+        self.assertEqual(self.verify().returncode, 0, self.out)
+        self.assertIn("fff-7.3.6-arch1-1+3.efi boots", self.out)
+
+    def test_a_second_kernel_without_an_image_is_reported(self):
+        self.good_chain()
+        self.write("usr/lib/modules/6.18.1-1-lts/vmlinuz", "k\n")
+        self.assertEqual(self.verify().returncode, 0, self.out)
+        self.assertIn("kernel 6.18.1-1-lts is installed but has no boot image", self.out)
+
+
+class TestSharedEsp(DeployHarness):
+    """26-secureboot-function: an ESP another system boots from."""
+
+    def before(self, foreign=False, **files):
+        d = self.tmp / "run/esp-before"
+        for rel, text in files.items():
+            p = d / rel.replace("__", "/").replace("_dot_", ".")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+        d.mkdir(parents=True, exist_ok=True)
+        if foreign:
+            (d / "foreign").write_text("loader/entries/arch.conf\n")
+
+    def probe(self, body):
+        r = self.run_steps("26-secureboot-function", extra_steps={"80-probe": body})
+        self.assertEqual(r.returncode, 0, self.out)
+
+    def test_the_other_systems_loader_conf_comes_back_with_a_visible_menu(self):
+        self.write("boot/loader/loader.conf", "default abc*\n")
+        self.before(True, loader__loader_dot_conf="default arch.conf\ntimeout 0\nconsole-mode max\n")
+        self.probe('shared_loader_conf "${TARGET}/boot"\n')
+        text = self.read("boot/loader/loader.conf")
+        self.assertIn("# Maze Linux boot menu", text)       # maze-sb-sign leaves it alone
+        self.assertIn("default arch.conf\nconsole-mode max\ntimeout 5\n", text)
+        self.before(True, loader__loader_dot_conf="timeout 9\n")
+        self.probe('shared_loader_conf "${TARGET}/boot"\n')
+        self.assertTrue(self.read("boot/loader/loader.conf").endswith("timeout 9\n"))
+
+    def test_step_70_does_not_hide_a_shared_menu(self):
+        self.write("etc/kernel/cmdline", "rw root=UUID=1\n")
+        self.write("etc/mkinitcpio.conf", "HOOKS=(base encrypt)\n")
+        self.write("boot/loader/loader.conf", "default abc*\n")
+        self.before(True, loader__loader_dot_conf="default arch.conf\n")
+        self.run_steps("26-secureboot-function", "70-cmdline-uki")
+        self.assertIn("timeout 5", self.read("boot/loader/loader.conf"))
+
+    def test_a_saved_boot_file_is_put_back(self):
+        self.write("boot/EFI/BOOT/BOOTX64.EFI", "systemd-boot from bootctl\n")
+        self.before(EFI__BOOT__BOOTX64_dot_EFI="windows loader\n")
+        self.probe('esp_restore "${TARGET}/boot" EFI/BOOT/BOOTX64.EFI || warn "no"\n')
+        self.assertEqual(self.read("boot/EFI/BOOT/BOOTX64.EFI"), "windows loader\n")
+
+
+class TestKeyboardAtBoot(DeployHarness):
+    def vconsole(self, layout, variant="", options=""):
+        self.write("etc/mkinitcpio.conf", "HOOKS=(base keyboard encrypt filesystems)\n")
+        self.write("etc/vconsole.conf", "KEYMAP=us\nXKBLAYOUT=old\n")
+        self.write("etc/X11/xorg.conf.d/00-keyboard.conf",
+                   f'Section "InputClass"\n        Option "XkbLayout" "{layout}"\n'
+                   f'        Option "XkbVariant" "{variant}"\n'
+                   + (f'        Option "XkbOptions" "{options}"\n' if options else "") + "EndSection\n")
+        self.run_steps("65-initramfs", env={"MAZE_BOOT_GPU_DRV": "i915"})
+        return self.read("etc/vconsole.conf")
+
+    def test_the_x11_layout_reaches_the_passphrase_prompt(self):
+        self.assertEqual(self.vconsole("cz"), "KEYMAP=us\nXKBLAYOUT=cz\n")
+        self.assertEqual(self.vconsole("us", "colemak"), "KEYMAP=us\nXKBLAYOUT=us\nXKBVARIANT=colemak\n")
+
+    def test_the_position_of_a_variant_is_kept(self):
+        self.assertEqual(self.vconsole("us,rs", ",latin", "grp:alt_shift_toggle"),
+                         "KEYMAP=us\nXKBLAYOUT=us,rs\nXKBVARIANT=,latin\nXKBOPTIONS=grp:alt_shift_toggle\n")
+
+    def test_nothing_strange_is_written(self):
+        self.assertEqual(self.vconsole("us$(id)"), "KEYMAP=us\nXKBLAYOUT=old\n")
+
 
 class TestFirstBootEnrolment(DeployHarness):
     """prepare_first_boot_enrolment / sb_enabled_live (26-secureboot-function)."""
@@ -1108,6 +1342,17 @@ class TestOptionsPage(DeployHarness):
         for unit in ("ollama", "cups", "bluetooth"):
             self.assertIn("systemctl disable " + unit, calls)
             self.assertNotIn("systemctl enable " + unit, calls)
+
+    def test_no_audit_log_means_no_sentinel_and_no_mirror_timer(self):
+        self.run_steps("85-services", env={"MAZE_OPTIONS": "opt-page-seen"}, security="none")
+        calls = self.chroot_calls()
+        self.assertIn("systemctl disable maze-sentinel.service maze-sentinel-setup.service", calls)
+        self.assertIn("systemctl disable reflector.timer", calls)
+        self.log.write_text("")
+        self.run_steps("85-services")
+        calls = self.chroot_calls()
+        self.assertIn("systemctl enable reflector.timer", calls)
+        self.assertNotIn("systemctl disable maze-sentinel.service maze-sentinel-setup.service", calls)
 
     def test_unticked_security_features_are_disabled(self):
         calls = self.services("", security="apparmor")
@@ -1325,6 +1570,35 @@ class TestOptionsPage(DeployHarness):
         lines = self.rank({"a.example": 0.1, "b.example": 0.2, "c.example": None, "d.example": None})
         self.assertEqual(lines, ["Server = https://old.example/$repo/os/$arch"])
         self.assertIn("could not rank the mirrors", self.out)
+
+
+
+class TestCalamaresSequence(unittest.TestCase):
+    """What etc/calamares/settings.conf runs on the target, and in which order."""
+
+    def test_the_chosen_language_is_written_to_the_target(self):
+        text = (ROOT / "maze-installer/etc/calamares/settings.conf").read_text()
+        steps = re.findall(r"^  - (\S+)", text[text.index("\n- exec:"):], re.M)
+        # After the copy (which brings the live en_US files) and before
+        # mazedeploy (80-locale-hosts-luks edits the locale.conf it writes).
+        self.assertIn("localecfg", steps)
+        self.assertLess(steps.index("unpackfs"), steps.index("localecfg"))
+        self.assertLess(steps.index("localecfg"), steps.index("mazedeploy"))
+
+    def test_a_failed_install_stays_mounted_and_keeps_its_log(self):
+        d = ROOT / "maze-installer/etc/calamares/modules"
+        self.assertRegex((d / "umount.conf").read_text(), r"(?m)^emergency: false$")
+        self.assertRegex((d / "preservefiles.conf").read_text(), r"(?m)^emergency: true$")
+
+    def test_system_account_names_are_refused(self):
+        text = (ROOT / "maze-installer/etc/calamares/modules/users.conf").read_text()
+        names = set(re.search(r"forbidden_names: \[(.*?)\]", text, re.S).group(1).replace(",", " ").split())
+        self.assertNotIn("maze", names)
+        self.assertLessEqual({"git", "games", "mail", "tor", "cups", "video", "users", "ghost", "qlam"}, names)
+
+    def test_the_chosen_keyboard_applies_while_passwords_are_typed(self):
+        conf = (ROOT / "maze-installer/etc/calamares/modules/keyboard.conf").read_text()
+        self.assertRegex(conf, r"(?m)^useLocale1: true$")
 
 
 if __name__ == "__main__":

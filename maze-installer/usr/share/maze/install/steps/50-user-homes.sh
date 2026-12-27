@@ -8,6 +8,7 @@ log "Applying Maze defaults to user home directories"
 for home in "${TARGET}"/home/*; do
     [[ -d "${home}" ]] || continue
     user=$(basename "${home}")
+    [[ "${user}" == "lost+found" ]] && continue     # ext4's own, on a separate /home
     # Only real accounts, and never through a symlink. With manual
     # partitioning a pre-existing /home can be reused, so entries here are not
     # necessarily ones Calamares created: a directory name was spliced into the
@@ -61,7 +62,16 @@ for home in "${TARGET}"/home/*; do
     # version at account-creation; the no-clobber copy above then can't replace it
     # and the user loses the Maze oh-my-zsh prompt + fastfetch banner. Overwrite
     # it explicitly. Same for .oh-my-zsh (must be the Maze one).
+    # On a kept /home that file is the user's own work: it stays next to it, under
+    # another name.
     if [[ -f "${TARGET}/etc/skel/.zshrc" ]]; then
+        if [[ -f "${home}/.zshrc" && ! -L "${home}/.zshrc" && ! -e "${home}/.zshrc.before-maze" \
+              && ! -L "${home}/.zshrc.before-maze" ]] \
+           && ! cmp -s "${home}/.zshrc" "${TARGET}/etc/skel/.zshrc" \
+           && ! head -n 20 "${home}/.zshrc" | grep -c 'grml-team' >/dev/null; then
+            mv -f "${home}/.zshrc" "${home}/.zshrc.before-maze" \
+                && log "${user}: kept the previous ~/.zshrc as ~/.zshrc.before-maze"
+        fi
         # rm first: cp -f writes THROUGH an existing symlink, so a ~/.zshrc
         # pointing elsewhere would have had root overwrite its target.
         rm -f "${home}/.zshrc" 2>/dev/null || true
@@ -134,7 +144,7 @@ EOF
     # machine after root-context maintenance (a chroot repair session) left
     # root-owned entries under ~/.ssh. Guarded: most fresh installs have no
     # ~/.ssh yet (not seeded by skel), so this is normally a no-op.
-    if [[ -d "${home}/.ssh" ]]; then
+    if [[ -d "${home}/.ssh" && ! -L "${home}/.ssh" ]]; then
         chmod 700 "${home}/.ssh" 2>/dev/null || true
         find "${home}/.ssh" -mindepth 1 -type d -exec chmod 700 {} \; 2>/dev/null || true
         find "${home}/.ssh" -mindepth 1 -type f -exec chmod 600 {} \; 2>/dev/null || true

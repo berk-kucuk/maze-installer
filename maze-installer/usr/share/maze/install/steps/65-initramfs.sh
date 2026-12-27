@@ -154,8 +154,8 @@ if [[ -f "${mkconf}" ]]; then
     # `plymouth-encrypt` hook in current mkinitcpio; only `encrypt`/`sd-encrypt`,
     # so swapping to it would make `mkinitcpio -P` fail and leave root unbootable.)
     if [[ "${ROOT_IS_LUKS}" -eq 1 ]] && grep -qE '^[[:space:]]*HOOKS=' "${mkconf}"; then
-        if ! grep -qE 'HOOKS=\([^)]*\bencrypt\b' "${mkconf}"; then
-            if grep -qE 'HOOKS=\([^)]*\bfilesystems\b' "${mkconf}"; then
+        if ! grep -qE '^[[:space:]]*HOOKS=\([^)]*\bencrypt\b' "${mkconf}"; then
+            if grep -qE '^[[:space:]]*HOOKS=\([^)]*\bfilesystems\b' "${mkconf}"; then
                 # Correct position: just before `filesystems` (after block).
                 sed -i -E '/^[[:space:]]*HOOKS=/ s/\bfilesystems\b/encrypt filesystems/' "${mkconf}" \
                     2>/dev/null || warn "could not insert encrypt hook into HOOKS"
@@ -166,7 +166,7 @@ if [[ -f "${mkconf}" ]]; then
             log "LUKS: forced 'encrypt' hook into HOOKS (it was missing — root would not have prompted)"
         fi
         # `keyboard` must precede `encrypt` or the passphrase can't be typed.
-        if ! grep -qE 'HOOKS=\([^)]*\bkeyboard\b' "${mkconf}"; then
+        if ! grep -qE '^[[:space:]]*HOOKS=\([^)]*\bkeyboard\b' "${mkconf}"; then
             sed -i -E '/^[[:space:]]*HOOKS=/ s/\bencrypt\b/keyboard encrypt/' "${mkconf}" 2>/dev/null || true
         fi
     fi
@@ -194,6 +194,32 @@ if [[ -f "${mkconf}" ]]; then
     sed -i -E 's|^[[:space:]]*COMPRESSION_OPTIONS=.*|COMPRESSION_OPTIONS=()|' "${mkconf}" 2>/dev/null || true
 fi
 
+# The keyboard layout of the disk passphrase prompt. Plymouth reads it from
+# vconsole.conf: with XKBLAYOUT set it types with that exact X11 layout,
+# otherwise it converts KEYMAP — and Calamares can only write a console keymap
+# there, which does not exist for every layout: Czech, Slovak, Albanian,
+# Bosnian, Algerian or Colemak users got US or another variant at the prompt,
+# different from what they typed the passphrase with. Copied from the X11 file
+# Calamares wrote for the login screen; the keys are the ones localectl writes.
+write_vconsole_xkb() {
+    local x11="${TARGET}/etc/X11/xorg.conf.d/00-keyboard.conf" vc="${TARGET}/etc/vconsole.conf"
+    local key val out=""
+    [[ -f "${x11}" ]] || return 0
+    for key in Layout Model Variant Options; do
+        val="$(sed -n -E "s/^[[:space:]]*Option[[:space:]]+\"[Xx]kb${key}\"[[:space:]]+\"([^\"]*)\".*/\1/p" "${x11}" | tail -n 1)"
+        [[ "${val}" =~ ^[A-Za-z0-9_,:+().-]+$ ]] || continue
+        # A variant list of commas only says "no variant".
+        [[ "${val//,/}" ]] || continue
+        out+="XKB${key^^}=${val}"$'\n'
+    done
+    [[ "${out}" == XKBLAYOUT=* ]] || return 0
+    [[ -f "${vc}" ]] && sed -i -E '/^[[:space:]]*XKB(LAYOUT|MODEL|VARIANT|OPTIONS)=/d' "${vc}"
+    printf '%s' "${out}" >> "${vc}" \
+        && log "Keyboard at the disk passphrase prompt: $(tr '\n' ' ' <<<"${out}")" \
+        || warn "could not write the keyboard layout to /etc/vconsole.conf"
+}
+write_vconsole_xkb
+
 # `consolefont` without a FONT= in /etc/vconsole.conf does nothing but print
 # "consolefont: no font found in configuration" on every UKI build — every
 # kernel update, every driver install. Calamares' initcpiocfg adds it
@@ -205,22 +231,14 @@ if [[ -f "${mkconf}" ]] && ! grep -qE '^[[:space:]]*FONT=[^[:space:]]' "${TARGET
         || warn "mkinitcpio HOOKS (consolefont) removal failed"
 fi
 
-# One UKI build path on the installed system. calamares-mount-api.sh emptied the
-# presets; with that, Arch's 90-mkinitcpio-install / 60-mkinitcpio-remove hooks
-# only print warnings on every update, and come back to life (copying images
-# onto the ESP) the moment a preset is regenerated from Arch's template. The
-# helper masks them only when every preset is the Maze empty one, and is the
-# same code the maze-secureboot scriptlet runs on existing installs. Run from
-# the host with MAZE_ROOT: it only reads and links files under the target, and
-# it must be in place before the first pacman transaction on the target.
+# One UKI build path on the installed system (10-helpers; already done if a
+# package transaction ran before this step).
+mask_preset_hooks
 _mkh="${TARGET}/usr/lib/maze-secureboot/mkinitcpio-hooks"
-if [[ -f "${_mkh}" ]]; then
-    MAZE_ROOT="${TARGET}" sh "${_mkh}" apply 2>&1 | sed 's/^/    /' || true
-    if [[ "$(MAZE_ROOT="${TARGET}" sh "${_mkh}" status 2>/dev/null)" == masked ]]; then
-        log "mkinitcpio: Arch's preset hooks disabled — the UKI is built only by kernel-install"
-    else
-        warn "mkinitcpio: Arch's preset hooks are still active (a preset is not the Maze empty one)"
-    fi
-else
+if [[ ! -f "${_mkh}" ]]; then
     log "mkinitcpio: maze-secureboot on the target predates the hook masking; its next upgrade applies it"
+elif [[ "$(MAZE_ROOT="${TARGET}" sh "${_mkh}" status 2>/dev/null)" == masked ]]; then
+    log "mkinitcpio: Arch's preset hooks disabled — the UKI is built only by kernel-install"
+else
+    warn "mkinitcpio: Arch's preset hooks are still active (a preset is not the Maze empty one)"
 fi

@@ -39,7 +39,7 @@ fi
 
 log "Enabling base Maze services"
 for svc in acpid power-profiles-daemon smartd fstrim.timer \
-           systemd-oomd fwupd-refresh.timer reflector.timer maze-flatpak-setup.service \
+           systemd-oomd fwupd-refresh.timer maze-flatpak-setup.service \
            maze-switchd.service maze-sentinel-setup.service maze-sentinel.service; do
     in_chroot systemctl enable "${svc}" >/dev/null 2>&1 || true
 done
@@ -47,7 +47,7 @@ done
 # The services the Options page lets the user leave out (all on by default).
 # Unticked ones are DISABLED, not just left alone: the live medium may have
 # enabled them, and unpackfs copied that.
-for _o in ollama:ollama tor:tor cups:cups bluetooth:bluetooth; do
+for _o in ollama:ollama tor:tor cups:cups bluetooth:bluetooth reflector:reflector.timer; do
     _name="${_o%%:*}"; _unit="${_o#*:}"
     if maze_option "${_name}" on; then
         in_chroot systemctl enable "${_unit}" >/dev/null 2>&1 || true
@@ -143,6 +143,13 @@ for _s in apparmor:apparmor firewalld:firewalld auditd:auditd clamav:clamav-fres
         log "Security feature ${_key} left off (${_unit} disabled)"
     fi
 done
+# Maze Sentinel reads the audit log and its units pull auditd in (Wants=), so an
+# unticked audit log came back at the next boot with it. (Turned on later with
+# `systemctl enable auditd maze-sentinel-setup maze-sentinel`.)
+if ! sec_selected auditd; then
+    in_chroot systemctl disable maze-sentinel.service maze-sentinel-setup.service >/dev/null 2>&1 || true
+    log "Maze Sentinel left off: it needs the audit log, which was unticked"
+fi
 # MAC randomization is owned exclusively by maze-guard now (its privileged helper
 # manages the interface's MAC). There is no NetworkManager drop-in or mac-changer
 # service to toggle here anymore — those were removed because a second randomiser

@@ -88,11 +88,16 @@ fi
 # only caller of this script) always passes the keyword "all", installing the
 # whole set below.
 #
-# NOT listed, on purpose — and this list must agree with maze-meta's depends:
+# NOT listed, on purpose — and this list must agree with maze-apps (maze-meta):
 # linux-chan-ai and sentinai. Both can send data to Google Gemini (Linux Chan
 # has no offline mode at all). A distribution whose promise is that nothing
 # leaves the machine by default cannot install them without asking; they stay
 # one `pacman -S` away in [mazelinux]. Until 2.0.0-22 they WERE in this list,
 # so every install got them while maze-meta and the docs said otherwise.
 DEFAULT_MAZE_APPS=(entropy-shield qlam maze-guard hazedrop haze maze-ai maze-connect maze-cloak maze-store)
+
+# The system half of maze-meta's depends, marked explicit in 98-keyring-final.sh.
+MAZE_SYSTEM_PACKAGES=(maze-meta maze-branding maze-hardening maze-plasma-config
+    maze-secureboot maze-snapshots maze-tools mazelinux-keyring maze-terminal
+    linux-lts plymouth-kcm paru)
 

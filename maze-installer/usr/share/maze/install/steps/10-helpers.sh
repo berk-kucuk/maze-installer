@@ -118,7 +118,7 @@ rank_mirrors() {   # <candidate mirrorlist>: prints the 10 quickest Server lines
         | sed 's#\$repo/os/\$arch$#core/os/x86_64/core.db#' \
         | timeout 90 xargs -r -P 10 -I{} curl -fsL --connect-timeout 3 --max-time 8 \
             -o /dev/null -w '%{http_code} %{time_total} %{url}\n' {} 2>/dev/null || true; } \
-        | awk '$1 == 200 { print $2, $3 }' | LC_ALL=C sort -n | head -n 10 \
+        | awk '$1 == 200 { print $2, $3 }' | LC_ALL=C sort -n | awk 'NR <= 10' \
         | sed -E 's#^[^ ]+ (.*)core/os/x86_64/core\.db$#Server = \1$repo/os/$arch#'
 }
 
@@ -141,9 +141,27 @@ pick_fastest_mirrors() {
     rm -f "${_ml}.maze-new" "${_ml}.maze-all" 2>/dev/null || true
 }
 
+# One UKI build path on the installed system. calamares-mount-api.sh emptied the
+# presets; with that, Arch's 90-mkinitcpio-install hook only prints warnings on
+# every update, and comes back to life (copying images onto the ESP) the moment a
+# preset is regenerated from Arch's template. 60-mkinitcpio-remove is worse:
+# mkinitcpio takes an empty PRESETS=() for "not set", so on a kernel upgrade it
+# deletes /boot/vmlinuz-linux and /boot/initramfs-linux*.img — the boot files of
+# another Arch system sharing this ESP. The helper masks both, only when every
+# preset is the Maze empty one, and is the same code the maze-secureboot
+# scriptlet runs on existing installs. Run from the host with MAZE_ROOT: it only
+# reads and links files under the target. It must be in place before the first
+# kernel upgrade on the target, whichever step does it.
+mask_preset_hooks() {
+    local _h="${TARGET}/usr/lib/maze-secureboot/mkinitcpio-hooks"
+    [[ -f "${_h}" ]] || return 0
+    MAZE_ROOT="${TARGET}" sh "${_h}" apply 2>&1 | sed 's/^/    /' || true
+}
+
 sync_upgrade_target() {
     [[ "${MAZE_TARGET_SYNCED}" -eq 1 ]] && return 0
     local _try _k _newer
+    mask_preset_hooks
     pick_fastest_mirrors
     log "Bringing the installed system up to date with the repos (pacman -Syu)"
     for _try in 1 2 3; do

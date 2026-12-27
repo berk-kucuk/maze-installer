@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""Maze Linux Calamares slideshow generator — "Gölge" design: a full-bleed maze
-under a low raking light, black and grey only. Writes slide-NN.svg (English)
-or slide-NN.tr.svg (Turkish), 1600x960; render each to PNG with rsvg-convert, then save it greyscale
-(magick f.png -colorspace Gray -define png:color-type=0 f.png) — the design has
-no colour, and that keeps each slide ~40% smaller.
-show.qml picks the set for the installer's language.
+"""Maze Linux Calamares artwork — "Gölge" design: a full-bleed maze under a low
+raking light, black and grey only. Writes SVGs next to this script:
 
-Usage: gen.py <brand-pixmaps-dir> [en|tr]
+  slide-NN-bg.svg                         the maze of slide NN (no words, no language)
+  slide-NN-text.svg / slide-NN-text.tr.svg   its words, on transparency
+  welcome.svg                             the picture on the welcome page (no words:
+                                          the language is chosen on that very page)
 
-The slides are shown scaled down to roughly 880x530, so keep text sizes as
-they are: anything smaller than ~20px here becomes unreadable on screen."""
+Two layers, because the space Calamares gives the slideshow depends on the window
+size: show.qml lets the background FILL it (cropped, never a bar) and fits the
+words inside it (never cropped). The slides are 1600x1025, the exact shape of
+that space (888x569) in the default 1100x720 window.
+
+Usage: gen.py <brand-pixmaps-dir> [en|tr]      (render.sh does all of it)
+
+The slides are shown scaled down to 888x569, so keep text sizes as they are:
+anything smaller than ~20px here becomes unreadable on screen."""
 import base64, os, random, sys
 
 OUT = os.path.dirname(os.path.abspath(__file__))
 BRAND = sys.argv[1]
 LANG = sys.argv[2] if len(sys.argv) > 2 else "en"
 SUFFIX = "" if LANG == "en" else "." + LANG
-W, H = 1600, 960
+W, H = 1600, 1025
 TOTAL = 7
 
 def b64(name):
@@ -60,7 +66,7 @@ TEXT = {
             ["Updates can be undone, so a bad one", "never costs you a working system."],
             [("Automatic snapshots", "Taken before every update"),
              ("maze-rollback", "Roll back with a single command"),
-             ("Recovery image", "For when an update breaks startup")]),
+             ("Fallback kernel", "Steps in if a new one won't start")]),
         7: ("ALWAYS UP TO DATE", ["Rolling, signed,", "and checked"],
             ["Fresh software every day, with every", "package verified before it installs."],
             [("Signed updates", "By Maze and Arch Linux"),
@@ -95,7 +101,7 @@ TEXT = {
             ["Güncellemeler geri alınabilir; kötü bir", "güncelleme çalışan sisteminize mal olmaz."],
             [("Otomatik anlık görüntü", "Her güncellemeden önce alınır"),
              ("maze-rollback", "Tek komutla geri alın"),
-             ("Kurtarma imajı", "Güncelleme açılışı bozarsa diye")]),
+             ("Yedek çekirdek", "Yenisi açılmazsa eskisi devreye girer")]),
         7: ("HER ZAMAN GÜNCEL", ["Sürekli, imzalı", "ve denetlenmiş"],
             ["Her gün güncel yazılım; her paket", "kurulmadan önce doğrulanır."],
             [("İmzalı güncellemeler", "Maze ve Arch Linux imzalı"),
@@ -156,11 +162,11 @@ def make_maze(cols, rows, seed):
             else: c += 1
     return segs
 
-def maze_layer(seed, light, clear=None):
+def maze_layer(seed, light, clear=None, W=W, H=H, S=72):
     """Full-bleed maze, lit from `light` (cx, cy as fractions); the cast
     shadows fall away from the light."""
-    S, cols, rows = 72, 24, 15
-    ox, oy = -40, -60
+    cols, rows = 24, 15
+    ox, oy = -40, -52
     segs = make_maze(cols, rows, seed)
     lx, ly = light
     sx = -46 if lx > 0.5 else 46
@@ -195,7 +201,7 @@ def progress(n, x, y, w=320, h=4, gap=10):
     return "".join(f'<rect x="{x + i*(seg+gap):.1f}" y="{y}" width="{seg:.1f}" height="{h}" rx="{h/2}" '
                    f'fill="{"#e6e6e6" if i < n else "#2e2e30"}"/>' for i in range(TOTAL))
 
-def brand(x=96, y=74):
+def brand(x=96, y=84):
     return (mark(x, y, 38, 0.92) +
             f'<text x="{x+56}" y="{y+27}" font-family="{SANS}" font-size="19" font-weight="600" '
             f'letter-spacing="5" fill="#8a8a8a">MAZE LINUX</text>')
@@ -206,45 +212,63 @@ def bullet(x, y):
 
 def feature_slide(n, kicker, title, sub, feats):
     x = 96
-    o = [f'<text x="{x}" y="222" font-family="{SANS}" font-size="20" font-weight="600" letter-spacing="5" fill="#8f8f8f">{kicker}</text>']
+    o = [f'<text x="{x}" y="248" font-family="{SANS}" font-size="20" font-weight="600" letter-spacing="5" fill="#8f8f8f">{kicker}</text>']
     for i, t in enumerate(title):
-        o.append(f'<text x="{x}" y="{310 + i*84}" font-family="{DISP}" font-size="72" font-weight="700" '
+        o.append(f'<text x="{x}" y="{336 + i*84}" font-family="{DISP}" font-size="72" font-weight="700" '
                  f'letter-spacing="-1.8" fill="url(#silver)">{t}</text>')
     for i, s in enumerate(sub):
-        o.append(f'<text x="{x}" y="{470 + i*38}" font-family="{SANS}" font-size="27" fill="#8c8c8c">{s}</text>')
+        o.append(f'<text x="{x}" y="{498 + i*38}" font-family="{SANS}" font-size="27" fill="#8c8c8c">{s}</text>')
     for i, (t, d) in enumerate(feats):
-        y = 610 + i * 84
+        y = 646 + i * 86
         o.append(bullet(x, y))
         o.append(f'<text x="{x+40}" y="{y}" font-family="{SANS}" font-size="29" font-weight="600" fill="#ededed">{t}</text>')
         o.append(f'<text x="{x+40}" y="{y+34}" font-family="{SANS}" font-size="22" fill="#7a7a7a">{d}</text>')
-    return (maze_layer(seed=100 + n, light=LIGHTS[n]) +
-            f'<rect width="{W}" height="{H}" fill="url(#fadeL)"/>' +
-            brand() + "".join(o) + progress(n, x, 880))
+    bg = maze_layer(seed=100 + n, light=LIGHTS[n]) + f'<rect width="{W}" height="{H}" fill="url(#fadeL)"/>'
+    return bg, brand() + "".join(o) + progress(n, x, 938)
 
 def welcome(title, sub):
     lw = 520
     lh = lw * 373 / 669
-    o = [maze_layer(seed=101, light=(0.5, 0.15), clear=(800, 450, 640, 380)),
-         f'<rect width="{W}" height="{H}" fill="url(#center)"/>',
-         f'<image href="data:image/png;base64,{LOGO}" x="{(W-lw)/2:.0f}" y="150" width="{lw}" height="{lh:.0f}"/>',
-         f'<text x="800" y="530" text-anchor="middle" font-family="{DISP}" font-size="68" font-weight="700" '
+    bg = (maze_layer(seed=101, light=(0.5, 0.15), clear=(800, 482, 640, 410)) +
+          f'<rect width="{W}" height="{H}" fill="url(#center)"/>')
+    o = [f'<image href="data:image/png;base64,{LOGO}" x="{(W-lw)/2:.0f}" y="180" width="{lw}" height="{lh:.0f}"/>',
+         f'<text x="800" y="562" text-anchor="middle" font-family="{DISP}" font-size="68" font-weight="700" '
          f'letter-spacing="-1.6" fill="url(#silver)">{title}</text>']
     for i, s in enumerate(sub):
-        o.append(f'<text x="800" y="{600 + i*42}" text-anchor="middle" font-family="{SANS}" font-size="28" fill="#8c8c8c">{s}</text>')
-    o.append(progress(1, 640, 860))
-    return "".join(o)
+        o.append(f'<text x="800" y="{632 + i*42}" text-anchor="middle" font-family="{SANS}" font-size="28" fill="#8c8c8c">{s}</text>')
+    o.append(progress(1, 640, 850))
+    return bg, "".join(o)
+
+def welcome_picture(w=1520, h=660, lw=560):
+    """The welcome page's picture: a small logo in a lit clearing of the maze.
+    Calamares shows it at its natural size, so render.sh makes it 760x330."""
+    lh = lw * 373 / 669
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+            f'<defs>{DEFS}<clipPath id="card"><rect width="{w}" height="{h}" rx="28"/></clipPath></defs>'
+            f'<g clip-path="url(#card)">'
+            + maze_layer(seed=101, light=(0.5, 0.1), clear=(w/2, h/2, 430, 230), W=w, H=h) +
+            f'<rect width="{w}" height="{h}" fill="url(#center)"/>'
+            f'<rect width="{w}" height="{h}" filter="url(#grain)"/></g>'
+            f'<image href="data:image/png;base64,{LOGO}" x="{(w-lw)/2:.0f}" y="{(h-lh)/2:.0f}" width="{lw}" height="{lh:.0f}"/>'
+            f'<rect x="1" y="1" width="{w-2}" height="{h-2}" rx="27" fill="none" stroke="#2c2c32" stroke-width="2"/></svg>')
 
 # Light comes from a different corner on each slide so consecutive slides
 # don't look identical; always from the right, where the maze is visible.
 LIGHTS = {2: (0.80, 0.25), 3: (0.85, 0.75), 4: (0.70, 0.20), 5: (0.90, 0.50),
           6: (0.75, 0.80), 7: (0.82, 0.30)}
 
-def svg(body):
+def svg(body, grain=False):
+    noise = f'<rect width="{W}" height="{H}" filter="url(#grain)"/>' if grain else ""
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">'
-            f'<defs>{DEFS}</defs>{body}<rect width="{W}" height="{H}" filter="url(#grain)"/></svg>')
+            f'<defs>{DEFS}</defs>{body}{noise}</svg>')
+
+def write(name, text):
+    with open(os.path.join(OUT, name), "w") as f:
+        f.write(text)
 
 slides = [welcome(*L[1])] + [feature_slide(n, *L[n]) for n in range(2, TOTAL + 1)]
-for i, body in enumerate(slides, 1):
-    with open(os.path.join(OUT, f"slide-{i:02d}{SUFFIX}.svg"), "w") as f:
-        f.write(svg(body))
+for i, (bg, words) in enumerate(slides, 1):
+    write(f"slide-{i:02d}-bg.svg", svg(bg, grain=True))
+    write(f"slide-{i:02d}-text{SUFFIX}.svg", svg(words))
+write("welcome.svg", welcome_picture())
 print(f"{len(slides)} slides ({LANG})")

@@ -33,6 +33,9 @@
 
 import json
 import os
+import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -49,6 +52,9 @@ GiB = 1024 * MiB
 # old. Windows' 100-300 MB ESP is below it; Ubuntu's 512 MiB and Fedora's
 # 600 MiB ones are above it.
 ESP_MIN_FREE = 400 * MiB
+# On a machine whose only GPU is NVIDIA the images carry nouveau and its firmware
+# (early KMS for the splash and the disk passphrase): 143-150 MB each.
+ESP_MIN_FREE_NOUVEAU = 700 * MiB
 # Free space the root partition must have before the system is copied in: the
 # live system (~13-15 GiB unpacked), the first full update (1-3 GiB) and the
 # AUR apps built on the target (onlyoffice-bin alone ~1.3 GiB).
@@ -71,6 +77,24 @@ def _run(argv, timeout=60):
 
 # --- facts about this machine -------------------------------------------------
 
+def esp_min_free(pci="/sys/bus/pci/devices"):
+    """Free space a reused ESP needs on this machine."""
+    vendors = set()
+    try:
+        for dev in os.listdir(pci):
+            try:
+                with open(os.path.join(pci, dev, "class")) as f:
+                    if not f.read().startswith("0x03"):     # display controllers
+                        continue
+                with open(os.path.join(pci, dev, "vendor")) as f:
+                    vendors.add(f.read().strip().lower())
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return ESP_MIN_FREE_NOUVEAU if vendors == {"0x10de"} else ESP_MIN_FREE
+
+
 def live_medium_disk(run=_run):
     """The disk the live system booted from: its partitions are not candidates."""
     rc, out = run(["findmnt", "-no", "SOURCE", "/run/archiso/bootmnt"])
@@ -78,7 +102,8 @@ def live_medium_disk(run=_run):
     if not src:
         # copytoram unmounts the medium; find it by the label archiso booted with.
         try:
-            cmdline = open("/proc/cmdline").read().split()
+            with open("/proc/cmdline") as f:
+                cmdline = f.read().split()
         except OSError:
             cmdline = []
         for arg in cmdline:
@@ -127,7 +152,8 @@ def _free_bytes(path, run=_run):
 
 def scan(run=_run):
     """Read-only survey of the disks. Returns plain data (see evaluate())."""
-    facts = {"esps": [], "ntfs": [], "bitlocker": [], "live_disk": live_medium_disk(run)}
+    facts = {"esps": [], "ntfs": [], "bitlocker": [], "live_disk": live_medium_disk(run),
+             "esp_min_free": esp_min_free()}
     rc, out = run(["lsblk", "-J", "-b", "-o", "PATH,TYPE,PARTTYPE,FSTYPE,SIZE,PKNAME,LABEL"])
     if rc != 0:
         facts["error"] = "lsblk failed"
@@ -161,7 +187,8 @@ def scan(run=_run):
             rc, _ = run(["ntfs-3g.probe", "--readwrite", path], timeout=30)
             state = {0: "ok", NTFS_HIBERNATED: "hibernated", NTFS_UNCLEAN: "unclean"}.get(rc, "unknown")
             facts["ntfs"].append({"path": path, "size": size, "state": state,
-                                  "label": d.get("label") or ""})
+                                  "label": d.get("label") or "",
+                                  "disk": "/dev/" + (d.get("pkname") or "")})
         elif fstype == "bitlocker":
             facts["bitlocker"].append({"path": path, "size": size})
     return facts
@@ -173,22 +200,24 @@ def _mb(n):
     return "{} MB".format(int(n // MiB))
 
 
-def _esp_problem(facts):
-    """None if some existing ESP can take Maze's boot images, else a description."""
-    esps = facts.get("esps") or []
-    if not esps:
-        return None
-    usable = [e for e in esps if e.get("fstype") == "vfat"
-              and (e["free"] if e.get("free") is not None else e["size"]) >= ESP_MIN_FREE]
-    if usable:
-        return None
+def _esp_text(esps):
     return ", ".join("{} ({} free of {})".format(
         e["path"], _mb(e["free"]) if e.get("free") is not None else "?", _mb(e["size"])) for e in esps)
 
 
-def evaluate(facts, choice=None):
+def _esp_split(facts, need):
+    """(existing ESPs that can take Maze's boot images, those that cannot)."""
+    good, small = [], []
+    for e in facts.get("esps") or []:
+        room = e["free"] if e.get("free") is not None else e["size"]
+        (good if e.get("fstype") == "vfat" and room >= need else small).append(e)
+    return good, small
+
+
+def evaluate(facts, choice=None, esp_path=None, disk=None):
     """Problems for this machine. choice: Calamares' install choice ("alongside",
     "replace", "erase", "manual") once the user has picked one, or None (launcher).
+    esp_path, disk: the ESP and the disk chosen on the partition page, if known.
     Returns [{"level": "block"|"warn", "code", "en", "tr"}]."""
     issues = []
 
@@ -196,7 +225,21 @@ def evaluate(facts, choice=None):
         issues.append({"level": level, "code": code, "en": en, "tr": tr})
 
     keeps_other_os = choice in (None, "alongside", "replace", "manual")
-    esp = _esp_problem(facts)
+    need = facts.get("esp_min_free") or ESP_MIN_FREE
+    good, small = _esp_split(facts, need)
+    chosen = [e for e in good + small if e["path"] == esp_path]
+    if chosen:
+        # The page's own choice counts, not that some other ESP would do.
+        good, small = ([e for e in l if e["path"] == esp_path] for l in (good, small))
+    esp = _esp_text(small) if small and not good else ""
+    if choice is None and small and good:
+        add("warn", "esp-one-too-small",
+            "This computer has more than one EFI system partition, and Maze does not fit on "
+            "{}. If you install next to another system, choose {} as the EFI system "
+            "partition on the partition page.".format(_esp_text(small), " / ".join(e["path"] for e in good)),
+            "Bu bilgisayarda birden çok EFI sistem bölümü var ve Maze {} üzerine sığmıyor. Başka "
+            "bir sistemin yanına kuracaksanız bölümlendirme sayfasında EFI sistem bölümü olarak "
+            "{} seçin.".format(_esp_text(small), " / ".join(e["path"] for e in good)))
     if esp and choice in (None, "alongside", "replace"):
         add("block" if choice else "warn", "esp-too-small",
             "The existing EFI system partition is too small for Maze Linux: {}. Maze needs "
@@ -204,15 +247,30 @@ def evaluate(facts, choice=None):
             "\"Replace a partition\" would leave a system that does not start. Use \"Erase "
             "disk\", or \"Manual partitioning\": make a new FAT32 partition of 1 GiB or "
             "more, mount it at /boot and give it the boot flag (Windows keeps its own; "
-            "pick the system in the firmware boot menu).".format(esp, _mb(ESP_MIN_FREE)),
+            "pick the system in the firmware boot menu).".format(esp, _mb(need)),
             "Mevcut EFI sistem bölümü Maze Linux için çok küçük: {}. Maze'in önyükleme "
             "imajları için orada en az {} boş alan gerekiyor; \"Yanına kur\" ve \"Bir "
             "bölümü değiştir\" açılmayan bir sistem bırakır. \"Diski sil\"i ya da \"Elle "
             "bölümlendirme\"yi kullanın: 1 GiB veya daha büyük yeni bir FAT32 bölümü "
             "oluşturun, /boot'a bağlayın ve boot bayrağını verin (Windows kendi bölümünü "
-            "korur; sistemi firmware önyükleme menüsünden seçersiniz).".format(esp, _mb(ESP_MIN_FREE)))
+            "korur; sistemi firmware önyükleme menüsünden seçersiniz).".format(esp, _mb(need)))
 
-    asleep = [n["path"] for n in facts.get("ntfs") or [] if n["state"] in ("hibernated", "unclean")]
+    # Only the volumes on the disk Maze goes to can stop the install: a data disk
+    # of a hibernated Windows is not touched by it.
+    ntfs = facts.get("ntfs") or []
+    if disk and choice == "alongside":
+        ntfs = [n for n in ntfs if n.get("disk", disk) == disk]
+    unclean = [n["path"] for n in ntfs if n["state"] == "unclean"]
+    if unclean and choice in (None, "alongside", "manual"):
+        add("block" if choice == "alongside" else "warn", "ntfs-unclean",
+            "A Windows partition was not closed properly ({}), for example after a crash or an "
+            "unplugged disk, and cannot be resized safely. Start Windows, run \"chkdsk /f\" on "
+            "it, then shut down normally.".format(", ".join(unclean)),
+            "Bir Windows bölümü düzgün kapatılmamış ({}); örneğin bir çökmeden ya da diskin "
+            "aniden çıkarılmasından sonra böyle olur ve güvenle küçültülemez. Windows'u açın, o "
+            "bölümde \"chkdsk /f\" çalıştırın, sonra normal şekilde kapatın.".format(", ".join(unclean)))
+
+    asleep = [n["path"] for n in ntfs if n["state"] == "hibernated"]
     if asleep and choice in (None, "alongside", "manual"):
         add("block" if choice == "alongside" else "warn", "windows-not-shut-down",
             "Windows was not fully shut down ({}): Fast Startup or hibernation left its "
@@ -253,13 +311,99 @@ def _mount_of(path, run=_run):
     return src.strip().split("[")[0], fs.strip()
 
 
-def check_target(root, run=_run, statvfs=os.statvfs):
+def _pe_section(path, name):
+    """Contents of one section of a PE file (a unified kernel image), or b""."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"MZ":
+                return b""
+            f.seek(0x3c)
+            pe = struct.unpack("<I", f.read(4))[0]
+            f.seek(pe)
+            head = f.read(24)
+            if head[:4] != b"PE\0\0":
+                return b""
+            count, optsize = struct.unpack("<H", head[6:8])[0], struct.unpack("<H", head[20:22])[0]
+            f.seek(pe + 24 + optsize)
+            for _ in range(min(count, 96)):
+                s = f.read(40)
+                if len(s) < 40:
+                    return b""
+                if s[:8].rstrip(b"\0") == name.encode():
+                    vsize, _va, rsize, off = struct.unpack("<IIII", s[8:24])
+                    f.seek(off)
+                    return f.read(min(vsize or rsize, rsize, 1 << 20))
+    except (OSError, struct.error):
+        pass
+    return b""
+
+
+def _root_exists(options, dev="/dev/disk"):
+    """Does the root file system a boot entry names still exist? True if it names
+    none, or in a way not understood here."""
+    ids = re.findall(r"(?:^|\s)(?:root|cryptdevice|rd\.luks\.uuid|rd\.luks\.name)="
+                     r"\"?(?:(UUID|PARTUUID)=)?(?:luks-)?([0-9A-Fa-f][0-9A-Fa-f-]{7,})", options)
+    if not ids:
+        return True
+    return any(os.path.exists(os.path.join(dev, "by-partuuid" if kind == "PARTUUID" else "by-uuid",
+                                           value.lower())) for kind, value in ids)
+
+
+# The boot files `bootctl install` and Calamares replace without asking.
+_ESP_FILES = ("EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/.maze", "EFI/systemd/systemd-bootx64.efi",
+              "EFI/systemd/systemd-boot-fallbackx64.efi", "loader/loader.conf")
+
+
+def save_esp(boot, dest=None, dev="/dev/disk"):
+    """Before anything is written to the ESP mounted at boot: drop the images of
+    Maze installs that no longer exist, and keep a copy of the other systems'
+    boot files, for 26-secureboot-function. Returns lines for the log."""
+    dest = dest or os.path.join(os.environ.get("MAZE_INSTALL_RUNDIR", "/run/maze-install"), "esp-before")
+    notes, foreign = [], []
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(dest, mode=0o700)
+    linux = os.path.join(boot, "EFI", "Linux")
+    for name in sorted(os.listdir(linux)) if os.path.isdir(linux) else []:
+        path = os.path.join(linux, name)
+        if not name.lower().endswith(".efi") or not os.path.isfile(path):
+            continue
+        osrel = _pe_section(path, ".osrel").decode("utf-8", "replace")
+        alive = _root_exists(_pe_section(path, ".cmdline").decode("utf-8", "replace").strip("\0\n "), dev)
+        if alive:
+            foreign.append("EFI/Linux/" + name)
+        elif re.search(r'(?m)^ID="?mazelinux"?\s*$', osrel):
+            # Its root was erased by this or an earlier reinstall: it can never
+            # start again, and two of them fill a small ESP.
+            os.unlink(path)
+            notes.append("removed {} (a Maze install that no longer exists)".format(name))
+    entries = os.path.join(boot, "loader", "entries")
+    for name in sorted(os.listdir(entries)) if os.path.isdir(entries) else []:
+        if name.endswith(".conf"):
+            with open(os.path.join(entries, name), errors="replace") as f:
+                options = " ".join(l.split(None, 1)[1] for l in f if re.match(r"\s*options\s+\S", l))
+            if _root_exists(options, dev):
+                foreign.append("loader/entries/" + name)
+    for rel in _ESP_FILES:
+        src = os.path.join(boot, rel)
+        if os.path.isfile(src):
+            os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+            shutil.copyfile(src, os.path.join(dest, rel))
+            notes.append("kept a copy of " + rel)
+    if foreign:
+        with open(os.path.join(dest, "foreign"), "w") as f:
+            f.write("\n".join(foreign) + "\n")
+        notes.append("another system boots from this ESP: " + ", ".join(foreign))
+    return notes
+
+
+def check_target(root, run=_run, statvfs=os.statvfs, need=None):
     """Blocking problems with the partitions Calamares just mounted under root."""
     issues = []
 
     def add(code, en, tr):
         issues.append({"level": "block", "code": code, "en": en, "tr": tr})
 
+    need = need or esp_min_free()
     root = root.rstrip("/") or "/"
     _, rootfs = _mount_of(root, run)
     if rootfs and rootfs not in ROOT_FILESYSTEMS:
@@ -303,12 +447,12 @@ def check_target(root, run=_run, statvfs=os.statvfs):
     try:
         st = statvfs(boot)
         free = st.f_bavail * st.f_frsize
-        if free < ESP_MIN_FREE:
+        if free < need:
             add("esp-full",
                 "The EFI system partition ({}) has {} free; Maze needs at least {} there "
-                "for its boot images.".format(src, _mb(free), _mb(ESP_MIN_FREE)),
+                "for its boot images.".format(src, _mb(free), _mb(need)),
                 "EFI sistem bölümünde ({}) {} boş alan var; Maze'in önyükleme imajları için en "
-                "az {} gerekiyor.".format(src, _mb(free), _mb(ESP_MIN_FREE)))
+                "az {} gerekiyor.".format(src, _mb(free), _mb(need)))
     except OSError:
         pass
     return issues

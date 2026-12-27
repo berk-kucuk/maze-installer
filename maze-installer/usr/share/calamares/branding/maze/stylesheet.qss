@@ -310,15 +310,16 @@ QTableCornerButton::section {
     border: none;
 }
 
-/* Welcome page — the failed-requirement rows. Calamares' ResultDelegate tints
-   each row from the Qt palette (amber for warnings, red for hard failures),
-   and with root's light palette those come out PALE, so the row text must be
-   DARK to be readable. QSS cannot change the tint; it can set the text. This
-   list only ever shows failed requirements, so the rule is scoped to it. */
+/* Welcome page — the failed-requirement rows. Calamares' ResultDelegate paints
+   each row itself: it takes THIS background colour, keeps only its brightness
+   and gives it a red (hard failure) or amber (warning) tint. So the background
+   must be a real colour — "transparent" counts as black — and dark enough for
+   the light row text. #2a1f1f is exactly the red tint, so the list reads as
+   one card. */
 ResultsListWidget QListView {
-    color: #1a1a1a;
-    background-color: transparent;
-    border: none;
+    color: #ececf0;
+    background-color: #2a1f1f;
+    border: 1px solid #4a2f2f;
 }
 
 /* ----- group boxes, frames, splitters --------------------------------------- */

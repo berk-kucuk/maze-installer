@@ -11,7 +11,10 @@ with this choice on the partition page, the installer says ...".
 import importlib.util
 import json
 import os
+import shutil
+import struct
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -59,10 +62,11 @@ class Machine:
 def scan(machine):
     orig = preflight._free_bytes
     preflight._free_bytes = lambda path, run=None: machine.free.get(path)
+    gpu, preflight.esp_min_free = preflight.esp_min_free, lambda: preflight.ESP_MIN_FREE
     try:
         return preflight.scan(run=machine.run)
     finally:
-        preflight._free_bytes = orig
+        preflight._free_bytes, preflight.esp_min_free = orig, gpu
 
 
 WINDOWS = {"nvme0n1": [
@@ -137,6 +141,26 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual(preflight.evaluate(facts, "erase"), [])
         self.assertIn(["ntfs-3g.probe", "--readwrite", "/dev/nvme0n1p3"], m.calls)
 
+    TWO = {"nvme0n1": WINDOWS["nvme0n1"], "sda": [part("/dev/sda1", ESP, "vfat", 2 * GiB, "sda")]}
+
+    def test_the_esp_chosen_on_the_page_counts_not_the_other_one(self):
+        facts = scan(Machine(self.TWO, free={"/dev/nvme0n1p1": 70 * MiB, "/dev/sda1": 2 * GiB}))
+        self.assertEqual(codes(preflight.evaluate(facts, "alongside", esp_path="/dev/nvme0n1p1"), "block"),
+                         ["esp-too-small"])
+        self.assertEqual(preflight.evaluate(facts, "alongside", esp_path="/dev/sda1"), [])
+        self.assertEqual([(i["code"], i["level"]) for i in preflight.evaluate(facts)],
+                         [("esp-one-too-small", "warn")])
+
+    def test_only_windows_on_the_target_disk_can_block(self):
+        disks = dict(self.TWO, sdb=[part("/dev/sdb1", MSDATA, "ntfs", 900 * GiB, "sdb", "Data")])
+        free = {"/dev/nvme0n1p1": 900 * MiB, "/dev/sda1": 2 * GiB}
+        facts = scan(Machine(disks, free=free, ntfs={"/dev/sdb1": "unclean"}))
+        self.assertEqual(preflight.evaluate(facts, "alongside", disk="/dev/nvme0n1"), [])
+        issues = preflight.evaluate(facts, "alongside", disk="/dev/sdb")
+        self.assertEqual(codes(issues, "block"), ["ntfs-unclean"])
+        self.assertIn("chkdsk", issues[0]["en"])
+        self.assertNotIn("Fast Startup", issues[0]["en"])
+
     def test_bitlocker_is_a_warning_unless_the_disk_is_erased(self):
         disks = {"nvme0n1": [part("/dev/nvme0n1p1", ESP, "vfat", 2 * GiB, "nvme0n1"),
                              part("/dev/nvme0n1p3", MSDATA, "BitLocker", 400 * GiB, "nvme0n1")]}
@@ -171,7 +195,8 @@ def target(mounts, parttypes, free):
         if path not in free:
             raise OSError
         return FakeStat(free[path])
-    return preflight.check_target("/tmp/root", run=run, statvfs=statvfs)
+    return preflight.check_target("/tmp/root", run=run, statvfs=statvfs,
+                                  need=preflight.ESP_MIN_FREE)
 
 
 GOOD_MOUNTS = {"/tmp/root": ("/dev/mapper/luks-1[/@]", "btrfs"),
@@ -203,6 +228,83 @@ class TestTarget(unittest.TestCase):
 
     def test_mbr_esp_is_accepted(self):
         self.assertEqual(target(GOOD_MOUNTS, {"/dev/nvme0n1p1": "0xef"}, GOOD_FREE), [])
+
+
+def uki(osrel, cmdline):
+    """The smallest PE file with an .osrel and a .cmdline section."""
+    data = [(b".osrel", osrel.encode()), (b".cmdline", cmdline.encode())]
+    off = 64 + 24 + 40 * len(data)
+    table = body = b""
+    for name, d in data:
+        table += name.ljust(8, b"\0") + struct.pack("<IIII", len(d), 0, len(d), off + len(body)) + b"\0" * 16
+        body += d
+    return (b"MZ".ljust(0x3c, b"\0") + struct.pack("<I", 64)
+            + b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, len(data), 0, 0, 0, 0, 0) + table + body)
+
+
+class TestSaveEsp(unittest.TestCase):
+    ALIVE, DEAD = "11111111-2222-3333-4444-555555555555", "99999999-2222-3333-4444-555555555555"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.boot, self.dest, self.dev = self.tmp / "boot", self.tmp / "run/esp", self.tmp / "dev"
+        for d in ("EFI/Linux", "EFI/BOOT", "loader/entries"):
+            (self.boot / d).mkdir(parents=True)
+        (self.dev / "by-uuid").mkdir(parents=True)
+        (self.dev / "by-uuid" / self.ALIVE).touch()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def save(self):
+        return preflight.save_esp(str(self.boot), str(self.dest), str(self.dev))
+
+    def test_only_images_of_a_maze_that_is_gone_are_removed(self):
+        maze, arch = "NAME=x\nID=mazelinux\n", "ID=arch\n"
+        files = {"dead-maze": uki(maze, f"rw cryptdevice=UUID={self.DEAD}:luks-1 root=/dev/mapper/luks-1"),
+                 "live-maze": uki(maze, f"root=UUID={self.ALIVE} rw"),
+                 "dead-arch": uki(arch, f"root=UUID={self.DEAD} rw"),
+                 "odd-maze": uki(maze, "root=/dev/sda2 rw"),
+                 "not-pe": b"garbage"}
+        for n, d in files.items():
+            (self.boot / "EFI/Linux" / (n + ".efi")).write_bytes(d)
+        self.save()
+        left = {p.stem for p in (self.boot / "EFI/Linux").iterdir()}
+        self.assertEqual(left, {"live-maze", "dead-arch", "odd-maze", "not-pe"})
+        foreign = (self.dest / "foreign").read_text()
+        self.assertIn("live-maze", foreign)
+        self.assertNotIn("dead", foreign)
+
+    def test_the_other_systems_files_are_copied(self):
+        (self.boot / "EFI/BOOT/BOOTX64.EFI").write_text("windows")
+        (self.boot / "loader/loader.conf").write_text("timeout 3\n")
+        (self.boot / "loader/entries/arch.conf").write_text(f"title Arch\noptions root=UUID={self.ALIVE} rw\n")
+        self.save()
+        self.assertEqual((self.dest / "EFI/BOOT/BOOTX64.EFI").read_text(), "windows")
+        self.assertEqual((self.dest / "loader/loader.conf").read_text(), "timeout 3\n")
+        self.assertIn("arch.conf", (self.dest / "foreign").read_text())
+
+    def test_an_empty_esp_leaves_no_trace_of_an_earlier_run(self):
+        self.dest.mkdir(parents=True)
+        (self.dest / "foreign").write_text("old\n")
+        shutil.rmtree(self.boot / "EFI")
+        self.assertEqual(self.save(), [])
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+
+class TestNeededRoom(unittest.TestCase):
+    def test_nouveau_only_machines_need_more(self):
+        with tempfile.TemporaryDirectory() as d:
+            def gpu(name, vendor, cls="0x030000"):
+                p = Path(d) / name
+                p.mkdir()
+                (p / "vendor").write_text(vendor + "\n")
+                (p / "class").write_text(cls + "\n")
+            gpu("a", "0x10de")
+            gpu("snd", "0x8086", "0x040300")
+            self.assertEqual(preflight.esp_min_free(d), 700 * MiB)
+            gpu("b", "0x8086")
+            self.assertEqual(preflight.esp_min_free(d), 400 * MiB)
 
 
 class TestCalamaresJob(unittest.TestCase):

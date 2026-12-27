@@ -35,7 +35,23 @@ firmware setup, then boot the Maze medium again."
     exit 1
 fi
 
+# One installer at a time: a second click opened a second Calamares as root, with
+# its own view of the same disks. The root half holds the lock below for as long
+# as Calamares runs; this half only looks, before touching the display grant that
+# the first one still needs.
+_lock=/run/maze-calamares.lock
+already_running() {
+    local msg="The installer is already open. Look for its window in the taskbar."
+    [[ "${LANGUAGE:-${LANG:-}}" == tr* ]] \
+        && msg="Kurulum programı zaten açık. Görev çubuğunda penceresini bulabilirsiniz."
+    command -v kdialog >/dev/null 2>&1 \
+        && kdialog --title "Maze Linux" --sorry "${msg}" >/dev/null 2>&1
+    printf '%s\n' "${msg}" >&2
+    exit 1
+}
+
 if [[ "${EUID}" -ne 0 ]]; then
+    [[ -e "${_lock}" ]] && ! flock -n "${_lock}" true && already_running
     # Let root connect to the user's X/XWayland server — only for as long as
     # Calamares runs. Not exec'd, so the grant can be revoked afterwards (also
     # when the launcher itself is interrupted); otherwise every root process
@@ -60,6 +76,23 @@ fi
 
 export QT_QPA_PLATFORM=xcb
 
+exec 9>"${_lock}" && { flock -n 9 || already_running; }
+
+# What a failed installation left: umount.conf keeps the new system mounted then,
+# so that its steps can be repeated. Starting over needs the disk free again —
+# the partition page offers no mounted partition for "Replace". Only Calamares'
+# own mount points, and only the LUKS mappings that were mounted there.
+for _m in /tmp/calamares-root-*; do
+    mountpoint -q "${_m}" 2>/dev/null || continue
+    _src="$(findmnt -nrRo SOURCE "${_m}" 2>/dev/null | sed 's/\[.*\]$//' | grep '^/dev/mapper/' | sort -u)"
+    umount -R "${_m}" 2>/dev/null || umount -Rl "${_m}" 2>/dev/null || true
+    while IFS= read -r _d; do
+        [[ -n "${_d}" ]] && cryptsetup close "${_d##*/}" 2>/dev/null
+    done <<<"${_src}"
+done
+# An explanation of the first start that belongs to that earlier attempt.
+rm -f /run/maze-install/sb-enroll-notice /run/maze-install/sb-enroll-notice.held
+
 # Preflight: warn, before anything else, about what would make an install fail
 # or not boot — an existing EFI partition too small for Maze (installing next
 # to Windows), Windows left hibernated by Fast Startup, BitLocker. Read-only.
@@ -68,14 +101,23 @@ export QT_QPA_PLATFORM=xcb
 # before the disk is touched).
 _preflight=/usr/share/maze/install/preflight.py
 if [[ -r "${_preflight}" ]] && command -v python3 >/dev/null 2>&1; then
-    timeout 3700 python3 "${_preflight}" --gui
+    timeout 3700 python3 "${_preflight}" --gui 9>&-
     [[ $? -eq 10 ]] && exit 0
 fi
 
 # Not exec: after Calamares closes, tell the user about the Secure Boot key
 # screen of the first boot (shown only when the install staged one, and only
 # once — "Restart now" shows it from finished.conf's restartNowCommand instead).
-calamares -d
+#
+# The machine must not sleep during an installation: not when idle, not on lid
+# close. (9>&-: nothing Calamares starts may keep the lock after this script.)
+# Calamares' own sleep block does not work here: it needs the session bus,
+# which root cannot reach. The lock is held exactly as long as Calamares runs. If logind
+# refuses it, the installer still opens.
+_awake=(systemd-inhibit --what=sleep:idle:handle-lid-switch --mode=block
+        --who="Maze Linux installer" --why="Installing Maze Linux")
+"${_awake[@]}" true >/dev/null 2>&1 || _awake=()
+"${_awake[@]}" calamares -d 9>&-
 rc=$?
 /usr/share/maze/install/sb-enroll-notice || true
 exit "${rc}"

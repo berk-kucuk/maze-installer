@@ -41,7 +41,10 @@ set_default_browser() {
     _browser_is_firefox "${f}" && return 0
     mkdir -p "$(dirname "${f}")" 2>/dev/null || true
     [[ -f "${f}" ]] || : > "${f}"
-    tmp="${f}.maze-tmp"
+    # A new file with a name nobody can have prepared: this runs as root in a
+    # user's home, and writing to a fixed name would follow a link left there.
+    tmp="$(mktemp "${f}.XXXXXX" 2>/dev/null)" \
+        || { warn "default browser: could not update ${f}"; return 0; }
     awk '
         BEGIN {
             n = split("x-scheme-handler/http x-scheme-handler/https x-scheme-handler/about \

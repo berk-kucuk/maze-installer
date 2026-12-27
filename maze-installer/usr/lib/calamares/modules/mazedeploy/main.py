@@ -7,13 +7,14 @@
 #   --list                     which steps exist (name, timeout, weight, titles)
 #   --begin   ROOT SECURITY    check the target, clear any earlier run's state
 #   --step    NAME ROOT SEC    once per step, each in its own process
+#   --note-failure NAME RESULT ROOT   a step this module had to kill
 #   --summary ROOT             summary; non-zero when the install is not safe
 #
 # so that, instead of one opaque "Shell Processes Job" that sat there for half
 # an hour, the user sees which step is running, what it is doing right now,
 # how many warnings it raised, and — when something goes wrong — which step
 # it was and where its log is. Every output line also goes to the Calamares
-# log (the debug window, and ~/.cache/calamares/session.log).
+# log (the debug window, and /root/.cache/calamares/session.log).
 #
 # A step that crashes or hangs does not stop the others (deploy-to-target.sh
 # records it and moves on); the install is reported FAILED at the end if any
@@ -154,6 +155,7 @@ def _reader(stream, q):
 def _run_step(script, step, root, security, label, base, span, env=None):
     """Run one step; stream its output. Returns (result, seconds, warnings)."""
     name = step["name"]
+    reported = False
     argv = [script, "--step", name, root, security]
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -161,6 +163,7 @@ def _run_step(script, step, root, security, label, base, span, env=None):
                                 start_new_session=True, env=env)
     except OSError as e:
         libcalamares.utils.warning("mazedeploy: cannot start {}: {}".format(name, e))
+        _call([script, "--note-failure", name, "failed", root], env)
         return "failed", 0, 0
 
     q = queue.Queue()
@@ -171,21 +174,23 @@ def _run_step(script, step, root, security, label, base, span, env=None):
     result, seconds, warnings = None, 0, 0
     detail, last_shown = "", 0.0
     while True:
+        # On every pass: a stuck step that keeps printing is stuck all the same.
+        if time.monotonic() > deadline:
+            libcalamares.utils.warning("mazedeploy: {} outlived its timeout; killing it".format(name))
+            _kill_session(proc.pid)
+            result = "timeout"
+            break
         try:
             line = q.get(timeout=1.0)
         except queue.Empty:
             line = ""
-            if time.monotonic() > deadline:
-                libcalamares.utils.warning("mazedeploy: {} outlived its timeout; killing it".format(name))
-                _kill_session(proc.pid)
-                result = "timeout"
-                break
         if line is None:
             break
         if line.startswith("@@maze-step "):
             f = line.split()
             if len(f) >= 5 and f[1] == name:
                 result = f[2]
+                reported = True
                 seconds = int(f[3]) if f[3].isdigit() else 0
                 warnings = int(f[4]) if f[4].isdigit() else 0
             continue
@@ -217,6 +222,10 @@ def _run_step(script, step, root, security, label, base, span, env=None):
         _kill_session(proc.pid)
     if result is None:
         result = "failed"
+    if not reported:
+        # The driver died or was killed before it could record anything, so the
+        # summary would not know about it.
+        _call([script, "--note-failure", name, result, root], env)
     return result, seconds, warnings
 
 
@@ -282,15 +291,24 @@ def run():
     except Exception:
         pass
 
-    if rc != 0:
+    # Not only the summary's word: it reads its records from the new system's disk,
+    # which may be full or have gone read-only.
+    if rc != 0 or failed:
+        notice = os.path.join(os.environ.get("MAZE_INSTALL_RUNDIR", "/run/maze-install"),
+                              "sb-enroll-notice")
+        try:
+            os.replace(notice, notice + ".held")   # --summary gives it back after a clean repair
+        except OSError:
+            pass
+        os.sync()
         words = {"failed": T("stopped with an error", "hata vererek durdu"),
                  "timeout": T("did not finish in time", "zamanında bitmedi"),
                  "critical": T("found a critical problem", "kritik bir sorun buldu")}
         head = "\n".join("• {} — {}".format(s["title"], words[r]) for s, r in failed)
-        # The failed job stops Calamares before `umount`, so the new system is
-        # still mounted: the steps that went wrong (and the final boot check)
-        # can be run again right here, in a terminal of the live session, with
-        # the same choices.
+        # The failed job stops Calamares before `umount` (umount.conf: not an
+        # emergency job), so the new system is still mounted: the steps that
+        # went wrong (and the final boot check) can be run again right here, in
+        # a terminal of the live session, with the same choices.
         rerun = [s["name"] for s, _ in failed]
         if any(s["name"] == "96-verify-boot" for s in steps) and "96-verify-boot" not in rerun:
             rerun.append("96-verify-boot")
@@ -307,9 +325,9 @@ def run():
                 (head + "\n\n" if head else "")
                 + T("Do not boot the new system as it is. Every step's log is in "
                     "/var/log/maze-installer/ on the new system; the installer's own log "
-                    "is ~/.cache/calamares/session.log.",
+                    "is /root/.cache/calamares/session.log, also saved there.",
                     "Yeni sistemi bu haliyle başlatmayın. Her adımın logu yeni sistemde "
                     "/var/log/maze-installer/ altında; kurulum programının kendi logu "
-                    "~/.cache/calamares/session.log dosyasında.")
+                    "/root/.cache/calamares/session.log dosyasında; bir kopyası da oraya kaydedilir.")
                 + "\n\n" + summary[-6000:])
     return None

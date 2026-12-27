@@ -14,6 +14,50 @@
 # removable BOOTX64.EFI with shim is harmless when SB is off (shim just
 # chainloads), so this does not affect a Secure-Boot-OFF boot.
 MAZE_SB_ESP=""
+
+# What was on the ESP before this install wrote to it: mazepreflight copies the
+# boot files of whoever used it here, right after mounting it (preflight.py
+# save_esp). Calamares' bootloader module then runs `bootctl install`, which
+# replaces \EFI\BOOT\BOOTX64.EFI and \EFI\systemd without asking, and rewrites
+# loader.conf. `foreign` exists there only when another system on this ESP still
+# boots from it (its entries or images, with a root that still exists).
+ESP_BEFORE="${MAZE_INSTALL_RUNDIR:-/run/maze-install}/esp-before"
+esp_foreign() { [[ -s "${ESP_BEFORE}/foreign" ]]; }
+
+# Put a saved boot file back (temp + rename: FAT has no journal).
+esp_restore() { # esp-dir relative-path
+    local src="${ESP_BEFORE}/$2" dst="$1/$2"
+    [[ -s "${src}" ]] || return 1
+    cmp -s "${src}" "${dst}" && return 0
+    mkdir -p "$(dirname "${dst}")" \
+        && cp -f "${src}" "${dst}.maze-new" && cmp -s "${src}" "${dst}.maze-new" \
+        && mv -f "${dst}.maze-new" "${dst}" && return 0
+    rm -f "${dst}.maze-new"
+    warn "Boot: could not put back $2 of the other system on this ESP"
+    return 1
+}
+
+# loader.conf on an ESP shared with another system: that system's own settings,
+# with the menu visible — both systems start through a menu that reads this one
+# file, and with a hidden menu the other one could no longer be picked. The
+# marker line makes maze-sb-sign keep the file as it is.
+shared_loader_conf() { # esp-dir
+    local f="$1/loader/loader.conf" t
+    mkdir -p "$1/loader"
+    t="$(sed -n 's/^[[:space:]]*timeout[[:space:]]\{1,\}//p' "${ESP_BEFORE}/loader/loader.conf" 2>/dev/null | tail -n 1 | tr -d '[:space:]')"
+    {
+        printf '# Maze Linux boot menu — shared with another system; its settings are kept.\n'
+        if [[ "${t}" =~ ^[1-9][0-9]*$ || "${t}" == menu-force ]]; then
+            cat "${ESP_BEFORE}/loader/loader.conf"
+        else
+            grep -v '^[[:space:]]*timeout' "${ESP_BEFORE}/loader/loader.conf" 2>/dev/null
+            printf 'timeout 5\n'
+        fi
+    } > "${f}.maze-new" && mv -f "${f}.maze-new" "${f}" \
+        && log "Boot: this ESP is shared with another system; the boot menu shows for a few seconds" \
+        || warn "Boot: could not write ${f#"${TARGET}"}"
+}
+
 setup_secure_boot() {
     local live_shim=/usr/share/shim-signed/shimx64.efi
     local live_mm=/usr/share/shim-signed/mmx64.efi
@@ -130,10 +174,26 @@ setup_secure_boot() {
     #    systemd-boot, which can never start with Secure Boot on), or a shim
     #    from an earlier Maze. Anything else belongs to another system on a
     #    shared ESP and is left alone; the "Maze Linux" entry starts \EFI\maze.
-    local _eb="${esp_abs}/EFI/BOOT" _ebx
+    #
+    #    `bootctl install` does not ask what was there, so the copy taken before
+    #    it decides, and goes back when it was another system's (Windows' copy
+    #    of its own loader, another distribution's shim or systemd-boot).
+    local _eb="${esp_abs}/EFI/BOOT" _ebx _was="${ESP_BEFORE}/EFI/BOOT"
     _ebx="${_eb}/BOOTX64.EFI"
-    if [[ ! -e "${_ebx}" ]] \
-       || cmp -s "${_ebx}" "${TARGET}/usr/lib/systemd/boot/efi/systemd-bootx64.efi" \
+    if [[ -s "${_was}/BOOTX64.EFI" && ! -e "${_was}/.maze" ]] \
+       && ! cmp -s "${_was}/BOOTX64.EFI" "${live_shim}" \
+       && ! cmp -s "${_was}/BOOTX64.EFI" "${keydir}/shimx64.efi" \
+       && { esp_foreign || ! grep -qaF '#### LoaderInfo: systemd-boot' "${_was}/BOOTX64.EFI"; }; then
+        esp_restore "${esp_abs}" EFI/BOOT/BOOTX64.EFI
+    fi
+    #    (systemd-boot on the live medium can be another build than the target's
+    #    once the target was updated; bootctl ran from the live medium.)
+    if [[ ! -e "${_ebx}" || -e "${_was}/.maze" ]] \
+       || { [[ ! -d "${ESP_BEFORE}" || ! -s "${_was}/BOOTX64.EFI" ]] \
+            && cmp -s "${_ebx}" /usr/lib/systemd/boot/efi/systemd-bootx64.efi; } \
+       || { ! esp_foreign \
+            && { cmp -s "${_ebx}" /usr/lib/systemd/boot/efi/systemd-bootx64.efi \
+                 || cmp -s "${_ebx}" "${TARGET}/usr/lib/systemd/boot/efi/systemd-bootx64.efi"; }; } \
        || cmp -s "${_ebx}" "${live_shim}" \
        || cmp -s "${_ebx}" "${keydir}/shimx64.efi"; then
         mkdir -p "${_eb}" && : > "${_eb}/.maze"
@@ -161,6 +221,8 @@ setup_secure_boot() {
                    | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1 \2/p' \
                    | tr 'A-Z' 'a-z')
     fi
+
+    if esp_foreign; then shared_loader_conf "${esp_abs}"; fi
 
     # 4) Sign now (explicit ESP — bootctl is unreliable in the install chroot).
     #    maze-sb-sign also writes the firmware entries: "Maze Linux" first in
@@ -208,6 +270,13 @@ setup_secure_boot() {
     # other systemd-boot entry belongs to another OS on another disk/ESP — an
     # existing Arch/Fedora/EndeavourOS install in a dual-boot setup — and
     # deleting it would make that system vanish from the firmware boot menu.
+    # The same goes for one that shares this ESP and started from the same
+    # \EFI\systemd before (esp_foreign): its loader and its entry are kept.
+    local _keep_sd=0 _keep_fb=0
+    if esp_foreign; then
+        esp_restore "${esp_abs}" EFI/systemd/systemd-bootx64.efi && _keep_sd=1
+        esp_restore "${esp_abs}" EFI/systemd/systemd-boot-fallbackx64.efi && _keep_fb=1
+    fi
     local bn esp_guid=""
     [[ -n "${espdev}" ]] && esp_guid="$(lsblk -rno PARTUUID "${espdev}" 2>/dev/null | head -1 | tr 'A-Z' 'a-z')"
     if [[ -z "${esp_guid}" ]]; then
@@ -215,7 +284,9 @@ setup_secure_boot() {
     else
         for bn in $(in_chroot efibootmgr -v 2>/dev/null \
                       | tr 'A-Z' 'a-z' \
-                      | grep -E 'systemd-boot(-fallback)?x64\.efi' \
+                      | awk -v sd="${_keep_sd}" -v fb="${_keep_fb}" '
+                            /systemd-boot-fallbackx64\.efi/ { if (!fb) print; next }
+                            /systemd-bootx64\.efi/          { if (!sd) print }' \
                       | grep -F "gpt,${esp_guid}," \
                       | sed -n 's/^boot\([0-9a-f]\{4\}\).*/\1/p'); do
             in_chroot efibootmgr --bootnum "${bn}" --delete-bootnum >/dev/null 2>&1 \

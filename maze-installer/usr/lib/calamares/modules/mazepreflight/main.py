@@ -65,13 +65,24 @@ def run():
         root = libcalamares.globalstorage.value("rootMountPoint")
         if not root or not os.path.isdir(root):
             return None
+        # Before the check: it may free room by dropping dead boot images.
+        try:
+            for note in pf.save_esp(os.path.join(root, "boot")):
+                libcalamares.utils.debug("mazepreflight: ESP: " + note)
+        except OSError as e:
+            libcalamares.utils.warning("mazepreflight: could not save the ESP's boot files: {}".format(e))
         issues = pf.check_target(root)
     else:
         choices = libcalamares.globalstorage.value("partitionChoices") or {}
         choice = str(choices.get("install", "") or "") or None
         facts = pf.scan()
         libcalamares.utils.debug("mazepreflight: install choice {!r}; found {!r}".format(choice, facts))
-        issues = pf.evaluate(facts, choice)
+        # What the partition page chose (Maze's Calamares patch 0004): with two
+        # ESPs, or Windows on another disk, the choice decides, not the rest.
+        target = libcalamares.globalstorage.value("mazeInstallTarget") or {}
+        libcalamares.utils.debug("mazepreflight: target {!r}".format(target))
+        issues = pf.evaluate(facts, choice, esp_path=str(target.get("esp") or "") or None,
+                             disk=str(target.get("disk") or "") or None)
 
     blocks = [i for i in issues if i["level"] == "block"]
     for i in issues:

@@ -174,7 +174,10 @@ in_chroot plymouth-set-default-theme maze >/dev/null 2>&1 || warn "plymouth-set-
 # loader.conf, so there is no vendor-branded filename to rename here.
 _loaderconf="${TARGET}/efi/loader/loader.conf"
 [[ -f "${_loaderconf}" ]] || _loaderconf="${TARGET}/boot/loader/loader.conf"
-if [[ -f "${_loaderconf}" ]]; then
+if esp_foreign; then
+    # Another system on this ESP uses the same menu: see 26-secureboot-function.
+    shared_loader_conf "$(dirname "$(dirname "${_loaderconf}")")"
+elif [[ -f "${_loaderconf}" ]]; then
     # Boot straight into Maze. The systemd-boot menu often does not even render
     # on the firmware's post-handoff console, so any nonzero timeout is just a
     # black screen the user sits through (can't be skipped), and Plymouth — which

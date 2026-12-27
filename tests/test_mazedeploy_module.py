@@ -67,9 +67,13 @@ class TestMazeDeployModule(unittest.TestCase):
             "critical() { printf '[maze-deploy] CRITICAL: %s\\n' \"$*\" >&2;"
             " printf '[%s] %s\\n' \"$MAZE_STEP\" \"$*\" >> \"${MAZE_CRITICAL_FILE:-/dev/null}\"; }\n")
         os.environ["MAZE_STEP_DIR"] = str(self.steps)
+        os.environ["MAZE_ALLOW_PLAIN_TARGET"] = "1"
+        os.environ["MAZE_INSTALL_RUNDIR"] = str(self.tmp / "run")
+        (self.tmp / "run").mkdir()
 
     def tearDown(self):
-        os.environ.pop("MAZE_STEP_DIR", None)
+        for v in ("MAZE_STEP_DIR", "MAZE_ALLOW_PLAIN_TARGET", "MAZE_INSTALL_RUNDIR"):
+            os.environ.pop(v, None)
         sys.modules.pop("libcalamares", None)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -102,6 +106,42 @@ class TestMazeDeployModule(unittest.TestCase):
         self.assertIn("sudo env MAZE_DEPLOY_STEPS=20-bad ", res[1])
         self.assertIn(str(self.target), res[1])
         self.assertTrue(any("still ran" in d for d in lc.debug))
+
+    def test_a_step_the_module_had_to_kill_is_on_record(self):
+        # The driver itself hangs: only the module's watchdog can end it.
+        self.step("20-stuck", 'log "x"\n', title="Stuck thing")
+        self.step("96-verify-boot", 'log "ok"\n')
+        driver = self.tmp / "driver"
+        driver.write_text(f'#!/bin/bash\n[[ $1 == --step && $2 == 20-stuck ]] && while :; do echo busy; sleep 0.1; done\n'
+                          f'exec {DRIVER} "$@"\n')
+        driver.chmod(0o755)
+        lock = self.target / "var/lib/pacman/db.lck"
+        lock.parent.mkdir(parents=True)
+        lock.write_text("")
+        lc, load = fake_libcalamares(str(self.target))
+        lc.job.configuration["script"] = str(driver)
+        mod = load()
+        mod.WATCHDOG_GRACE = -58          # 60 s step timeout: 2 s here
+        res = mod.run()
+        self.assertIsInstance(res, tuple)
+        self.assertIn("Stuck thing — did not finish in time", res[1])
+        self.assertIn("20-stuck", (self.target / "var/log/maze-installer/critical.txt").read_text())
+        self.assertIn("timeout", (self.target / "var/log/maze-installer/steps.tsv").read_text())
+        self.assertFalse(lock.exists(), "pacman's lock was left behind")
+
+    def test_a_failed_step_fails_the_job_even_if_the_summary_is_clean(self):
+        self.step("20-bad", "false\n", title="Bad")
+        driver = self.tmp / "driver"
+        driver.write_text(f'#!/bin/bash\ncase $1 in\n--step) echo "@@maze-step $2 failed 1 0"; exit 1;;\n'
+                          f'--summary) echo all fine; exit 0;;\nesac\nexec {DRIVER} "$@"\n')
+        driver.chmod(0o755)
+        (self.tmp / "run/sb-enroll-notice").write_text("lang=en\n")
+        lc, load = fake_libcalamares(str(self.target))
+        lc.job.configuration["script"] = str(driver)
+        res = load().run()
+        self.assertIsInstance(res, tuple)
+        self.assertFalse((self.tmp / "run/sb-enroll-notice").exists())
+        self.assertIn("/root/.cache/calamares/session.log", res[1])
 
     def test_critical_problem_fails_the_job(self):
         self.step("20-crit", 'critical "root can log in without a password"\n', title="Root lock")
